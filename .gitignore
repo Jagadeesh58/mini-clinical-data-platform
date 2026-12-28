@@ -2,17 +2,29 @@
 data/
 out/
 state/
+coherent-clinical-data-csv/
+patients.csv
+conditions.csv
+medications.csv
+observations.csv
+clinical_stage_*
 *.key
 *.pem
 *.env
 .env
+.env.*
+!.env.example
 *.duckdb
 *.duckdb.wal
 *.db
 *.sqlite
+*.sqlite3
 *.log
 *.csv
 *.zip
+*.tar.gz
+*.tgz
+*.7z
 docs/problem.pdf
 docs/*.pdf
 
@@ -24,6 +36,7 @@ __pycache__/
 *$py.class
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
 .coverage
 htmlcov/
 dist/

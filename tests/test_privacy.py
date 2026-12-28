@@ -51,6 +51,83 @@ def test_key_persists_once_created(tmp_path: Path) -> None:
     assert len(k1) == 32
 
 
+def _mp_key_and_guard_worker(
+    state_dir_str: str,
+    barrier,
+    out_queue,
+) -> None:
+    import sys
+
+    from pipeline.guard import QueryGuard
+    from pipeline.privacy import load_or_create_key
+
+    state_dir = Path(state_dir_str)
+    barrier.wait()
+    hmac_key = load_or_create_key(state_dir / "hmac.key")
+    hist_key = load_or_create_key(state_dir / "history.key")
+    guard = QueryGuard(state_dir, timeout=15.0)
+    # All processes submit the identical safe cohort (size 20 out of 50) concurrently.
+    count = guard.evaluate_and_record("mp_ds", 50, {f"p{i}" for i in range(20)})
+    out_queue.put(
+        {
+            "hmac_hex": hmac_key.hex(),
+            "hist_hex": hist_key.hex(),
+            "count": count,
+            "pid": sys.executable,
+        }
+    )
+
+
+def test_atomic_key_creation_multiprocessing_and_malformed_recovery(tmp_path: Path) -> None:
+    """Multiple real processes starting simultaneously converge on one valid key and intact DB."""
+    import multiprocessing
+    import sqlite3
+
+    from pipeline.privacy import load_valid_hex_key
+
+    ctx = multiprocessing.get_context("spawn")
+    n_procs = 6
+    for round_idx in range(3):
+        state_dir = tmp_path / f"mp_round_{round_idx}"
+        barrier = ctx.Barrier(n_procs)
+        out_q = ctx.Queue()
+        procs = [
+            ctx.Process(target=_mp_key_and_guard_worker, args=(str(state_dir), barrier, out_q))
+            for _ in range(n_procs)
+        ]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=30)
+            assert p.exitcode == 0, f"Worker failed in round {round_idx} with exit {p.exitcode}"
+
+        results = [out_q.get(timeout=5) for _ in range(n_procs)]
+        hmac_keys = {r["hmac_hex"] for r in results}
+        hist_keys = {r["hist_hex"] for r in results}
+        assert len(hmac_keys) == 1
+        assert len(hist_keys) == 1
+        assert len(next(iter(hmac_keys))) == 64
+        assert len(next(iter(hist_keys))) == 64
+        assert hmac_keys != hist_keys
+        assert all(r["count"] == 20 for r in results)
+
+        with sqlite3.connect(str(state_dir / "history.sqlite")) as scon:
+            assert scon.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+    # Malformed key files fail safely without echoing secret content.
+    bad_key = tmp_path / "bad.key"
+    secret_marker = "NOT_HEX_SECRET_MARKER_ZZ"
+    bad_key.write_text(secret_marker, encoding="ascii")
+    with pytest.raises(ValueError) as exc:
+        load_valid_hex_key(bad_key)
+    assert secret_marker not in str(exc.value)
+
+    short_key = tmp_path / "short.key"
+    short_key.write_text("ab" * 16 + "\n", encoding="ascii")
+    with pytest.raises(ValueError, match="short"):
+        load_valid_hex_key(short_key)
+
+
 def test_leap_day_birthday_and_age_cap_unchanged_by_shifting(tmp_path: Path) -> None:
     assert capped_age_at(date(2000, 2, 29), date(2018, 2, 28)) == 17
     assert capped_age_at(date(2000, 2, 29), date(2018, 3, 1)) == 18

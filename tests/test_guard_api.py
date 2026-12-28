@@ -275,3 +275,111 @@ def test_cli_uses_same_guard_and_persists_history(
     )
     assert rc2 == 2
     assert REFUSAL_MESSAGE in capsys.readouterr().err
+
+
+def test_approved_lab_queries_validation_and_threshold_differencing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Approved lab thresholds work via API & CLI; invalid/walking/diff attacks are blocked."""
+    from tests.fixtures import write_csv_folder
+
+    # Build a synthetic dataset with:
+    # - 12 patients HbA1c = 7.5 (> 7.0, > 6.5, > 5.7)
+    # - 10 patients HbA1c = 6.8 (> 6.5, > 5.7, not > 7.0)  [diff 7.0 vs 6.5 is 10 -> allowed!]
+    # - 3  patients HbA1c = 5.9 (> 5.7, not > 6.5)        [diff 6.5 vs 5.7 is 3  -> refused!]
+    # - 20 control patients without HbA1c                 [total N = 45, complements >= 20]
+    ds_dir = tmp_path / "lab_ds"
+    patients = []
+    observations = []
+    for i in range(12):
+        pid = f"LAB-HI-{i}"
+        patients.append([pid, "1980-01-01", "", "", "", "", "Hi", f"LabHi{i}X", "1 Rd", "F"])
+        observations.append(["2021-01-01", pid, "4548-4", "HbA1c", "7.5", "%", "numeric"])
+    for i in range(10):
+        pid = f"LAB-MID-{i}"
+        patients.append([pid, "1981-01-01", "", "", "", "", "Mid", f"LabMid{i}X", "2 Rd", "M"])
+        observations.append(["2021-01-01", pid, "4548-4", "HbA1c", "6.8", "%", "numeric"])
+    for i in range(3):
+        pid = f"LAB-LOW-{i}"
+        patients.append([pid, "1982-01-01", "", "", "", "", "Low", f"LabLow{i}X", "3 Rd", "F"])
+        observations.append(["2021-01-01", pid, "4548-4", "HbA1c", "5.9", "%", "numeric"])
+    for i in range(20):
+        pid = f"LAB-CTRL-{i}"
+        patients.append([pid, "1975-01-01", "", "", "", "", "Ctrl", f"LabCtrl{i}X", "4 Rd", "M"])
+    write_csv_folder(ds_dir, patients, [], [], observations)
+
+    out_dir = tmp_path / "out"
+    state_dir = tmp_path / "state"
+    run_pipeline(ds_dir, out_dir=out_dir, key_file=state_dir / "hmac.key", history_dir=state_dir)
+    db = out_dir / "clinical.duckdb"
+    hist = tmp_path / "lab_hist"
+    client = TestClient(create_app(db_path=db, history_dir=hist))
+
+    # Approved HbA1c > 6.5 (%) via API
+    r65 = client.post(
+        "/count",
+        json={"lab_code": "4548-4", "unit": "%", "comparison": ">", "threshold": 6.5},
+    )
+    assert r65.status_code == 200
+    assert r65.json() == {"count": 22}
+
+    # Approved HbA1c > 7.0 via CLI matches API (diff = 10 >= min_count)
+    rc70 = query_cli_main(
+        [
+            "--db",
+            str(db),
+            "--history-dir",
+            str(hist),
+            "--lab",
+            "4548-4",
+            "--unit",
+            "%",
+            "--op",
+            ">",
+            "--threshold",
+            "7.0",
+        ]
+    )
+    assert rc70 == 0
+    assert '"count": 12' in capsys.readouterr().out
+
+    # Repeated identical query allowed
+    r65_rep = client.post(
+        "/count",
+        json={"lab_code": "4548-4", "comparison": ">", "threshold": 6.5},
+    )
+    assert r65_rep.status_code == 200
+    assert r65_rep.json() == {"count": 22}
+
+    # Threshold differencing attack: > 5.7 (25) vs > 6.5 (22) differs by 3 -> refused!
+    r57 = client.post(
+        "/count",
+        json={"lab_code": "4548-4", "comparison": ">", "threshold": 5.7},
+    )
+    assert r57.status_code == 403
+    assert r57.json() == {"error": REFUSAL_MESSAGE}
+
+    # Unapproved fine-grained threshold (6.3) & exact '=' refused under approved_templates
+    for bad_payload in (
+        {"lab_code": "4548-4", "comparison": ">", "threshold": 6.3},
+        {"lab_code": "4548-4", "comparison": "=", "threshold": 6.5},
+        {"lab_code": "99999-9", "comparison": ">", "threshold": 5.0},
+    ):
+        r = client.post("/count", json=bad_payload)
+        assert r.status_code == 403
+        assert r.json() == {"error": REFUSAL_MESSAGE}
+
+    # Unsupported unit, invalid operator, non-finite & invalid numbers rejected cleanly (400)
+    for invalid_kwargs in (
+        {"lab_code": "4548-4", "unit": "mmol/mol", "comparison": ">", "threshold": 6.5},
+        {"lab_code": "4548-4", "unit": "furlongs", "comparison": ">", "threshold": 6.5},
+        {"lab_code": "4548-4", "comparison": "!=", "threshold": 6.5},
+        {"lab_code": "4548-4", "comparison": ">", "threshold": "NaN"},
+        {"lab_code": "4548-4", "comparison": ">", "threshold": "Infinity"},
+        {"lab_code": "4548-4", "comparison": ">", "threshold": float("nan")},
+        {"lab_code": "4548-4", "comparison": ">", "threshold": float("inf")},
+        {"lab_code": "4548-4", "comparison": ">", "threshold": "not_a_number"},
+        {"lab_code": "4548-4", "comparison": ">", "threshold": True},
+    ):
+        with pytest.raises(QueryValidationError):
+            validate_cohort_query(**invalid_kwargs)

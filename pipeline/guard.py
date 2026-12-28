@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import re
-import secrets
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -18,6 +18,8 @@ import duckdb
 
 from config import (
     AGE_CAP,
+    APPROVED_LAB_ALLOWLIST,
+    APPROVED_LAB_OPS,
     DEFAULT_GUARD_POLICY,
     DEFAULT_SQLITE_TIMEOUT,
     MIN_COHORT_COUNT,
@@ -31,9 +33,11 @@ from config import (
     RESEARCH_MIN_AGE,
 )
 from pipeline.clean import extract_ingredients
+from pipeline.privacy import load_or_create_key
 
 _CODE_RE = re.compile(r"^[A-Za-z0-9.\-]{1,40}$")
 _DRUG_RE = re.compile(r"^[A-Za-z0-9 +\-]{1,64}$")
+_UNIT_RE = re.compile(r"^[A-Za-z0-9/%_{}.\[\]\-°µ]{1,32}$")
 _ALLOWED_OPS: dict[str, str] = {
     ">": ">",
     ">=": ">=",
@@ -66,6 +70,7 @@ class CohortQuery:
     comparison: str | None = None
     threshold: float | None = None
     later_than_first_drug_start: bool = False
+    unit: str | None = None
 
     def normalized_drug(self) -> str | None:
         if not self.drug:
@@ -76,7 +81,7 @@ class CohortQuery:
         return self.drug.strip().lower()
 
     def canonical_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "diagnosis_code": self.diagnosis_code,
             "drug": self.normalized_drug(),
             "min_age_at_first_start": self.min_age_at_first_start,
@@ -85,6 +90,9 @@ class CohortQuery:
             "threshold": self.threshold,
             "later_than_first_drug_start": self.later_than_first_drug_start,
         }
+        if self.unit is not None:
+            payload["unit"] = self.unit
+        return payload
 
 
 def validate_cohort_query(
@@ -96,6 +104,7 @@ def validate_cohort_query(
     comparison: str | None = None,
     threshold: float | str | Decimal | None = None,
     later_than_first_drug_start: bool = False,
+    unit: str | None = None,
 ) -> CohortQuery:
     """Strictly validate query parameters. Never echoes invalid input in errors."""
     diag = (
@@ -120,6 +129,15 @@ def validate_cohort_query(
     if lab is not None and not _CODE_RE.fullmatch(lab):
         raise QueryValidationError("Invalid lab code format.")
 
+    unit_norm: str | None = None
+    if unit is not None and str(unit).strip() != "":
+        raw_unit = str(unit).strip()
+        if not _UNIT_RE.fullmatch(raw_unit):
+            raise QueryValidationError("Invalid unit format.")
+        if lab is None:
+            raise QueryValidationError("Lab code is required when specifying a unit.")
+        unit_norm = raw_unit
+
     op_norm: str | None = None
     if comparison is not None and str(comparison).strip():
         raw_op = str(comparison).strip()
@@ -130,6 +148,8 @@ def validate_cohort_query(
     thresh_float: float | None = None
     if threshold is not None and str(threshold).strip() != "":
         if isinstance(threshold, bool):
+            raise QueryValidationError("Invalid threshold value.")
+        if isinstance(threshold, float) and not math.isfinite(threshold):
             raise QueryValidationError("Invalid threshold value.")
         try:
             dec = Decimal(str(threshold))
@@ -143,6 +163,13 @@ def validate_cohort_query(
         if isinstance(exp, int) and exp < -1:
             raise QueryValidationError("Threshold allows at most one decimal place.")
         thresh_float = float(dec)
+        if not math.isfinite(thresh_float):
+            raise QueryValidationError("Invalid threshold value.")
+
+    if unit_norm is not None and lab is not None:
+        spec = APPROVED_LAB_ALLOWLIST.get(lab)
+        if spec is None or unit_norm != spec["unit"]:
+            raise QueryValidationError("Unsupported unit for specified lab code.")
 
     if any(x is not None for x in (op_norm, thresh_float)) and lab is None:
         raise QueryValidationError("Lab code is required when specifying comparison or threshold.")
@@ -164,6 +191,7 @@ def validate_cohort_query(
         comparison=op_norm,
         threshold=thresh_float,
         later_than_first_drug_start=bool(later_than_first_drug_start),
+        unit=unit_norm,
     )
 
 
@@ -300,39 +328,49 @@ _ALLOWED_POLICIES = frozenset({"approved_templates", "pairwise"})
 
 
 def is_approved_template(query: CohortQuery) -> bool:
-    """Return True if query matches the official research template or a single-filter count."""
-    if query.canonical_dict() == default_research_query().canonical_dict():
+    """Allow the official research query, single-filter counts, and allowlisted lab thresholds."""
+    research_dict = default_research_query().canonical_dict()
+    cand_dict = query.canonical_dict()
+    cand_no_unit = {k: v for k, v in cand_dict.items() if k != "unit"}
+    if cand_no_unit == research_dict and query.unit in (None, "%"):
         return True
+
     has_diag = query.diagnosis_code is not None
     has_drug = query.drug is not None
     has_lab = query.lab_code is not None
     single_dim = (int(has_diag) + int(has_drug) + int(has_lab)) == 1
-    no_extra_slicing = (
-        query.min_age_at_first_start is None
-        and query.comparison is None
-        and query.threshold is None
-        and not query.later_than_first_drug_start
-    )
-    return single_dim and no_extra_slicing
+    if (
+        not single_dim
+        or query.min_age_at_first_start is not None
+        or query.later_than_first_drug_start
+    ):
+        return False
+
+    # Pure single-dimension count without numeric threshold slicing.
+    if query.comparison is None and query.threshold is None:
+        if has_lab and query.unit is not None:
+            spec = APPROVED_LAB_ALLOWLIST.get(query.lab_code or "")
+            return spec is not None and query.unit == spec["unit"]
+        return True
+
+    # Approved single-dimension numeric lab-threshold query against coarse allowlisted cutoffs.
+    if has_lab and query.comparison is not None and query.threshold is not None:
+        spec = APPROVED_LAB_ALLOWLIST.get(query.lab_code or "")
+        if spec is None:
+            return False
+        if query.unit is not None and query.unit != spec["unit"]:
+            return False
+        if query.comparison not in APPROVED_LAB_OPS:
+            return False
+        allowed_thresholds = spec["thresholds"]
+        return isinstance(allowed_thresholds, frozenset) and query.threshold in allowed_thresholds
+
+    return False
 
 
 def _load_or_create_history_key(history_dir: Path) -> bytes:
-    """Load or generate a dedicated HMAC key for query-history member fingerprints."""
-    history_dir.mkdir(parents=True, exist_ok=True)
-    key_path = history_dir / "history.key"
-    if key_path.is_file():
-        raw = key_path.read_text(encoding="ascii").strip()
-        key = bytes.fromhex(raw)
-        if len(key) < 32:
-            raise ValueError("History HMAC key must be at least 32 bytes.")
-        return key
-    key = secrets.token_bytes(32)
-    key_path.write_text(key.hex() + "\n", encoding="ascii")
-    try:
-        key_path.chmod(0o600)
-    except OSError:
-        pass
-    return key
+    """Atomically load or generate a dedicated HMAC key for query-history member fingerprints."""
+    return load_or_create_key(history_dir / "history.key")
 
 
 def _fingerprint_member(patient_id: str, key: bytes) -> str:

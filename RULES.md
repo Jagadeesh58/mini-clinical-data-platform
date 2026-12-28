@@ -117,4 +117,9 @@ Because ages are computed before shifting and stored directly (capped at `90`, r
   - `total_population - count` is `1..9`, or
   - for any earlier accepted query `B` in the dataset's persisted history, `|A - B|` or `|B - A|` is `1..9`.
 - Query history is stored per dataset SHA-256 hash outside `out/` in transactional SQLite (`state/history.sqlite`, `BEGIN IMMEDIATE`, WAL, `synchronous=FULL`, keyed HMAC-SHA256 member fingerprints), persisting across restarts and concurrent processes.
-- Default release policy (`approved_templates`) permits only the official research query template and single-filter counts (no extra slicing/thresholds), blocking arbitrary overlapping multi-filter combinations including the 3-query bypass. Opt-in `pairwise` mode exists only for attack demonstrations and tests.
+- First-use creation of `state/hmac.key` and `state/history.key` uses an fsynced sibling temp file published atomically via `os.link` (with `O_EXCL` fallback), `0o600` permissions where supported, strict hex/length validation, and bounded retries so concurrent processes always converge on one valid key.
+- Default release policy (`approved_templates`) permits:
+  1. The official research query template.
+  2. Single-filter counts (diagnosis-only, drug-only, or lab-code-only without thresholds).
+  3. Single-dimension **allowlisted lab-threshold queries** (`APPROVED_LAB_ALLOWLIST` in `config.py`: validated LOINC code, canonical unit match, `>`, `>=`, `<`, or `<=` operator only, finite number with max 1 decimal place, and coarse clinically standard cutoffs — e.g., HbA1c `4548-4` in `%` at `{5.7, 6.0, 6.5, 7.0, 8.0, 9.0}`).
+  Arbitrary multi-filter combinations, unsupported labs/units, exact `=` on continuous labs, and non-allowlisted thresholds (threshold walking) are refused with the identical privacy refusal message. Opt-in `pairwise` mode exists only for attack demonstrations and tests.

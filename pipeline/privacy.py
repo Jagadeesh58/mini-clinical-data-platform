@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import csv
+import errno
 import hashlib
 import hmac
+import os
+import re
 import secrets
 import shutil
 import tempfile
+import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import date, timedelta
@@ -25,27 +29,126 @@ from pipeline.clean import (
 )
 
 DEFAULT_MAX_SHIFT_DAYS = 365
+_HEX_KEY_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 
-def load_or_create_key(key_path: Path) -> bytes:
-    """Load and validate local HMAC secret key (min 32 bytes hex), or generate once."""
-    if key_path.is_file():
+def load_valid_hex_key(key_path: Path, *, min_bytes: int = 32) -> bytes:
+    """Read and strictly validate a hex-encoded secret key file without echoing content."""
+    try:
         raw = key_path.read_text(encoding="ascii").strip()
-        try:
-            key = bytes.fromhex(raw)
-        except ValueError as exc:
-            raise ValueError("HMAC key file is malformed (expected hex).") from exc
-        if len(key) < 32:
-            raise ValueError("HMAC key file is too short; expected at least 32 bytes.")
-        return key
-    key_path.parent.mkdir(parents=True, exist_ok=True)
-    key = secrets.token_bytes(32)
-    key_path.write_text(key.hex() + "\n", encoding="ascii")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError("HMAC key file is unreadable or invalid encoding.") from exc
+    if not raw or len(raw) % 2 != 0 or not _HEX_KEY_RE.fullmatch(raw):
+        raise ValueError("HMAC key file is malformed (expected hex).")
+    key = bytes.fromhex(raw)
+    if len(key) < min_bytes:
+        raise ValueError(f"HMAC key file is too short; expected at least {min_bytes} bytes.")
+    return key
+
+
+def _write_all_fsync(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(data):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("Short write while creating secret key file.")
+        written += n
+    os.fsync(fd)
+
+
+def _restrict_key_permissions(key_path: Path) -> None:
     try:
         key_path.chmod(0o600)
     except OSError:
         pass
-    return key
+
+
+def load_or_create_key(
+    key_path: Path,
+    *,
+    min_bytes: int = 32,
+    max_retries: int = 50,
+) -> bytes:
+    """Atomically create or load a hex HMAC key across concurrent processes.
+
+    Publishes via fsynced sibling temp file + atomic hard-link (os.link) so racing
+    processes never overwrite the winner or read a partially written key.
+    """
+    if min_bytes < 32:
+        raise ValueError("min_bytes must be at least 32.")
+
+    if key_path.is_file():
+        return load_valid_hex_key(key_path, min_bytes=min_bytes)
+
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (secrets.token_bytes(min_bytes).hex() + "\n").encode("ascii")
+
+    for attempt in range(max_retries):
+        if key_path.is_file():
+            try:
+                return load_valid_hex_key(key_path, min_bytes=min_bytes)
+            except ValueError:
+                # Only retry if another writer may be finishing an external non-atomic write.
+                if attempt + 1 >= max_retries:
+                    raise
+                time.sleep(0.005 * min(attempt + 1, 10))
+                continue
+
+        tmp_path = key_path.parent / f".{key_path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        fd: int | None = None
+        try:
+            fd = os.open(
+                str(tmp_path),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+            _write_all_fsync(fd, payload)
+            os.close(fd)
+            fd = None
+            _restrict_key_permissions(tmp_path)
+
+            try:
+                os.link(str(tmp_path), str(key_path))
+                _restrict_key_permissions(key_path)
+                return bytes.fromhex(payload.decode("ascii").strip())
+            except FileExistsError:
+                # Another process won the creation race; read and validate winner's key.
+                time.sleep(0.002 * min(attempt + 1, 10))
+                continue
+            except OSError as exc:
+                if exc.errno in (errno.EEXIST,):
+                    time.sleep(0.002 * min(attempt + 1, 10))
+                    continue
+                # Fallback for filesystems that do not support hard links: exclusive create.
+                fb_fd: int | None = None
+                try:
+                    fb_fd = os.open(
+                        str(key_path),
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o600,
+                    )
+                    _write_all_fsync(fb_fd, payload)
+                    os.close(fb_fd)
+                    fb_fd = None
+                    _restrict_key_permissions(key_path)
+                    return bytes.fromhex(payload.decode("ascii").strip())
+                except FileExistsError:
+                    time.sleep(0.005 * min(attempt + 1, 10))
+                    continue
+                finally:
+                    if fb_fd is not None:
+                        os.close(fb_fd)
+        finally:
+            if fd is not None:
+                os.close(fd)
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    return load_valid_hex_key(key_path, min_bytes=min_bytes)
 
 
 def pseudonymize_id(raw_patient_id: str, key: bytes) -> str:

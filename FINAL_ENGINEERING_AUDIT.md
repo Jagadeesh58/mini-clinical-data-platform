@@ -2,55 +2,58 @@
 
 ## Summary Matrix
 
-| Area | Before | After | Verification Evidence |
+| Remaining Issue | Fix Implemented | Regression Test / Evidence | Actual Status |
 | --- | --- | --- | --- |
-| Clinical correctness | Default `as_of=2026-12-31` could drop valid future-dated records; bad `STOP` dates initially rejected rows | Default `as_of=None` accepts all valid calendar dates (cutoff optional via `--as-of`); invalid, future, before-birth, and pre-start `STOP` dates are blanked and rows kept in both SQL & independent `csv` check | `test_no_default_as_of_keeps_future_valid_dates`, `test_bad_stop_dates_are_blanked_and_kept`, real-data `MATCH: 66` |
-| Privacy & disclosure policy | Pairwise guard allowed arbitrary overlapping exact queries (3-query bypass) | Default `approved_templates` policy permits only the official research template and single-filter counts; arbitrary overlapping multi-filter combinations refused identically; opt-in `pairwise` kept for honest bypass demos | `test_approved_templates_blocks_arbitrary_multi_filter`, `demo_bad_inputs.py` (`10/10`), `attack_results` (7 checks) |
-| Concurrency & history | Non-atomic JSON read-modify-write with unkeyed SHA-256 member hashes | Transactional SQLite (`history.sqlite`, `BEGIN IMMEDIATE`, WAL, `synchronous=FULL`, configurable timeout) with keyed HMAC-SHA256 member fingerprints (`state/history.key`) | `test_concurrent_sqlite_guard_threads_and_processes` (both threads & subprocesses) |
-| Release certificate | Verified HMAC signature only; did not hash actual output files or check Markdown | `verify_certificate_integrity()` checks JSON schema, key format/length (`>=32` bytes), HMAC signature, actual `clinical.duckdb` & `rejection_log.csv` SHA-256 hashes, missing files, and exact `certificate.md` match | `test_full_run_publishes_certificate_and_clean_log` (7 tampering cases), CLI `CERT_VERIFY_EXIT=0` |
-| Laboratory units | Numeric codes where every row had blank units slipped through with empty `unit` | Rejects numeric observations with blank unit or no established canonical unit (`missing_numeric_unit`); text observations remain unit-less; HbA1c `%` unrounded; `33914-3` `mL/min ↔ mL/min/{1.73_m2}` unchanged | `test_missing_numeric_unit_rejected_for_all_and_partial_blanks`, real-data `unit_converted: 14,680` |
-| Secrets & packaging | Local key rotated after audit; old outer zip contained `.git/` | Local key/state/out rotated and regenerated; clean source-only `clinical-platform-final.zip` verified free of `.git`, datasets, DBs, keys, state, caches, nested zips, and PDFs | Archive inspection (`0` sensitive entries) |
-| Reliability | `--out` path collisions were unchecked before work | `_validate_out_dir()` runs before any work, refuses equal/inside/containing `--data`, existing file, or non-empty dir without `.clinical_platform_out` marker; never deletes on refusal | `test_out_dir_safety_checks_and_normal_rerun` |
-| CI & quality | `ruff check`, `pytest`, `demo_bad_inputs.py` | Added `ruff format --check .` alongside lint, tests, and adversarial demo; all files formatted | `RUFF_ALL_EXIT=0`, `35 passed`, `demo_bad_inputs.py` `10/10` |
+| Lab query restrictions | Added `APPROVED_LAB_ALLOWLIST` + `APPROVED_LAB_OPS` in `config.py` and optional `unit` validation across `pipeline/guard.py`, `api.py`, and `query.py`. Default `approved_templates` allows the official research query, pure single-filter counts, and single-dimension allowlisted lab-threshold queries (e.g., HbA1c `4548-4` in `%` at `{5.7, 6.0, 6.5, 7.0, 8.0, 9.0}`, operators `>`, `>=`, `<`, `<=`). Blocks unsupported labs, incompatible units, exact `=`, non-finite numbers, threshold walking, and small/complement/pairwise differences via SQLite history. | `test_approved_lab_queries_validation_and_threshold_differencing` + real Coherent CLI checks (`4548-4 > 6.5%` → `84`, `6.3` → exit `2`, `mmol/mol` → exit `1`) | **PASS** |
+| Key creation race | Implemented shared atomic `load_or_create_key()` and `load_valid_hex_key()` in `pipeline/privacy.py` (fsynced sibling temp file via `O_CREAT \| O_EXCL` + atomic `os.link` publication, `0o600` permissions where supported, strict hex/length validation, bounded retries, zero key leakage in exceptions). Reused in `pipeline/guard.py` and `pipeline/certificate.py`. | `test_atomic_key_creation_multiprocessing_and_malformed_recovery` (6 spawned processes with `multiprocessing.Barrier`, 3 rounds, identical 32-byte keys, intact SQLite `PRAGMA integrity_check == 'ok'`) | **PASS** |
+| Exposed keys in outer archives | Deleted old local `state/` (`hmac.key`, `history.key`, `history.sqlite`) and `out/`, regenerated fresh cryptographic keys and rebuilt full Coherent Data Set outputs (fresh pseudonyms, shifted DuckDB, rejection log, certificates, SQLite history). Verified old key fingerprints differ (`1BD01499` → `1F32B8A1`, `2AC9BC2C` → `F56F695C`). Removed nested `clinical-platform/submission.zip`. | Key SHA-256 fingerprint check + Git history scan (`0` forbidden filenames, `0` secret patterns, `0` 64-hex literals) | **PASS** |
+| Certificate schema validation | Added `schema_version: "1.0"` and strict `_validate_certificate_schema()` checking exact top-level key set (missing and unexpected extra fields), field types (rejecting `bool` as `int`), strict 64-char lowercase hex hashes and signature, safe basenames (rejecting `../` and unexpected output files), and resolved-path containment — plus HMAC, DuckDB/rejection-log SHA-256, and Markdown match. | `test_full_run_publishes_certificate_and_clean_log` (11+ tampering/schema scenarios) + CLI `CERT_EXIT=0` (`VALID`) | **PASS** |
+| ZIP contamination | Built single canonical source-only archive `clinical-platform-final.zip` outside both repos (single root `clinical-platform/`), excluding `.git/`, datasets, DBs, SQLite files, keys, caches, venvs, PDFs, and nested zips. Verified by extracting to a fresh temp directory and running the full test suite. | Archive entry scan + isolated extraction test run | **PASS** |
+| Git tracking & `.gitignore` | Expanded `.gitignore` (`*.sqlite3`, `.env.*`, `!.env.example`, `.mypy_cache/`, dataset CSV names, archive formats, `coherent-clinical-data-csv/`, `clinical_stage_*`) and added `scripts/check_repo_clean.py`. | `git ls-files` + `git check-ignore -v` + `scripts/check_repo_clean.py` (`CLEAN: 30 tracked files`) | **PASS** |
+| CI workflow | Updated `.github/workflows/ci.yml` to run `scripts/check_repo_clean.py`, module import validation, `ruff check .`, `ruff format --check .`, `pytest -v`, and `python demo_bad_inputs.py`. | Local equivalent verified (`EC_LINT=0`, `EC_CLEAN=0`, `EC_TEST=0`, `EC_DEMO=0`) | **PASS** |
 
-## Modified Files & Purpose
+## Modified & Added Files
 
-- `config.py`: Default `DEFAULT_AS_OF = None`, `DEFAULT_GUARD_POLICY = "approved_templates"`, `DEFAULT_SQLITE_TIMEOUT = 10.0`.
-- `pipeline/clean.py`: Optional `as_of`, bad-`STOP` blanking (`invalid_stop_blanked`, `stop_before_birth_blanked`, `stop_after_as_of_blanked`), unmatched drug strength/form stripping (`0` empty ingredients on real data), strict `missing_numeric_unit` rejection.
-- `pipeline/privacy.py`: Strict hex key validation (`load_or_create_key`), optional `as_of` metadata (`"none"` when omitted), safe bulk `COPY` with cached date/age.
-- `pipeline/guard.py`: Transactional SQLite history (`BEGIN IMMEDIATE`, WAL, `synchronous=FULL`), keyed HMAC-SHA256 fingerprints, `approved_templates` default policy + opt-in `pairwise`.
-- `pipeline/certificate.py`: `verify_certificate_integrity()` checking schema, key, HMAC, actual DuckDB & rejection-log SHA-256 hashes, missing files, and Markdown match.
-- `pipeline/verify.py`: Optional `as_of`, bad-`STOP` parity with `clean.py`, 7th attack check (`unapproved_multi_filter_template`).
-- `run.py`: `--out` path safety + `.clinical_platform_out` marker file, optional `--as-of` (default `None`).
-- `query.py`, `api.py`: Expose `--policy` defaulting to `approved_templates`; shared `QueryGuard`.
-- `demo_bad_inputs.py`: Expanded to 10/10 checks including `unapproved_multi_filter_blocked`.
-- `.github/workflows/ci.yml`: Added `ruff format --check .`.
-- `tests/test_clean.py`, `tests/test_guard_api.py`, `tests/test_pipeline_e2e.py`: Added tests for `as_of=None`, `missing_numeric_unit`, `approved_templates`, thread & multi-process SQLite concurrency, and 7 certificate tampering scenarios.
-- `README.md`, `RULES.md`, `docs/DESIGN.md`, `docs/DEMO.md`, `AI_LOG.md`: Synced documentation to exact verified behavior and numbers.
+- `config.py`: `CERTIFICATE_SCHEMA_VERSION = "1.0"`, `APPROVED_LAB_OPS`, `APPROVED_LAB_ALLOWLIST`.
+- `pipeline/privacy.py`: `load_valid_hex_key()`, atomic cross-process `load_or_create_key()` (`O_EXCL` + `fsync` + `os.link`, `0o600` chmod where supported, safe errors).
+- `pipeline/guard.py`: Optional `unit` parameter + validation, allowlisted lab-threshold support inside `is_approved_template()`, finite float check, delegates history key creation to `load_or_create_key()`.
+- `pipeline/certificate.py`: `schema_version: "1.0"`, strict `_validate_certificate_schema()`, safe basename/path checks, delegates key loading to `load_valid_hex_key()`.
+- `api.py`, `query.py`: Expose optional `unit` / `--unit` through shared `QueryGuard`.
+- `scripts/check_repo_clean.py`: Stdlib-only CI check preventing tracked secrets, datasets, DBs, archives, and bytecode.
+- `.gitignore`, `.github/workflows/ci.yml`: Expanded ignore rules + repo-cleanliness & import checks in CI.
+- `tests/test_guard_api.py`, `tests/test_privacy.py`, `tests/test_pipeline_e2e.py`: Approved lab queries + threshold differencing + API/CLI parity; 6-process `spawn`+`Barrier` atomic key creation & malformed key recovery; expanded certificate schema/path/type/hash tampering suite.
+- `README.md`, `RULES.md`, `docs/DESIGN.md`, `docs/DEMO.md`, `AI_LOG.md`, `FINAL_ENGINEERING_AUDIT.md`: Synced documentation with final verified behavior and results; removed stale internal commit-batch reference absent from public history.
 
-## Test & Real-Data Execution Summary
+## Verification Results
 
-- `ruff check .` → `All checks passed!` (`exit 0`)
-- `ruff format --check .` → `25 files already formatted` (`exit 0`)
-- `pytest -v` → **`35 passed, 1 warning`** (`exit 0`, Starlette `httpx`/`httpx2` deprecation warning)
-- `python demo_bad_inputs.py` → **`{"passed": 10, "total": 10}`** (`exit 0`)
-- Real Coherent Data Set (`python run.py --data <DATA_FOLDER>`) → `RUN_EXIT_CODE=0`, **`172.32s`**, **`research_count: 66`**, `verification: MATCH`, `research_query_recorded: true`, `leak_scan: PASS`, `CERT_VERIFY_EXIT=0` (`VALID: release certificate signature, output hashes, and Markdown verified.`).
-- Reconciliation: `patients.csv` `3,539 = 3,539 + 0` (`changed: 0`); `conditions.csv` `35,874 = 35,874 + 0` (`changed: 0`); `medications.csv` `371,210 = 371,210 + 0` (`changed: 368,946`); `observations.csv` `1,480,409 = 1,479,160 + 1,249` (`changed: 14,680`).
+- `scripts/check_repo_clean.py`: **`CLEAN`** (`exit 0`)
+- `ruff check .`: **`All checks passed!`** (`exit 0`)
+- `ruff format --check .`: **`27 files already formatted`** (`exit 0` after formatting pass)
+- `pytest -v`: **`37 passed, 1 warning`** (`49.82s`, Starlette `httpx`/`httpx2` deprecation warning; `0` failed, `0` skipped)
+- `python demo_bad_inputs.py`: **`{"passed": 10, "total": 10}`** (`exit 0`)
+- Real Coherent Data Set rebuild (rotated keys, `out/` regenerated):
+  - `RUN_EXIT=0`, **`164.99s`**, **`research_count: "66"`**, `verification: "MATCH"`, `research_query_recorded: true`, `leak_scan: "PASS"`
+  - `CERT_EXIT=0` (`VALID: release certificate signature, output hashes, and Markdown verified.`)
+  - Reconciliation: `patients.csv` `3,539 = 3,539 + 0` (`changed: 0`); `conditions.csv` `35,874 = 35,874 + 0` (`changed: 0`); `medications.csv` `371,210 = 371,210 + 0` (`changed: 368,946`); `observations.csv` `1,480,409 = 1,479,160 + 1,249` (`changed: 14,680`).
+  - Approved lab query checks (temp history): `4548-4 > 6.5%` → **`84`** (`exit 0`); `4548-4 > 6.3` → refused identically (`exit 2`); `4548-4` with `unit="mmol/mol"` → rejected (`exit 1`).
+- Git history audit: `HIST_FORBIDDEN_FILENAMES: []`, `HIST_SECRET_PATTERN_HITS: 0`, `HIST_64HEX_ADDED_LINES: 0`.
 
 ## Remaining Honest Limitations
 
 1. **Opt-in `pairwise` policy:** If explicitly enabled instead of default `approved_templates`, a crafted 3-query inclusion-exclusion attack bypasses pairwise checks when total `N` is known. Production unrestricted querying requires calibrated differential-privacy noise and per-user query budgets.
 2. **HMAC certificate signature:** Shared-secret integrity check for the **key holder** — not a publicly verifiable asymmetric signature (e.g., Ed25519).
 3. **Refusal-as-oracle:** Identical refusal messages still reveal that a privacy rule triggered.
-4. **2-letter surnames:** Strict word-boundary leak matching can false-positive on short English words in prose reports.
-5. **Key rotation:** Rotating `state/hmac.key` changes pseudonyms, date offsets, and certificate HMACs; always republish `out/` and delete stale history/keys safely when rotating.
-6. **Out of scope:** Authentication, RBAC, per-user query budgets, central audit logs, DP noise, dashboard, cloud hosting.
+4. **Coarse lab thresholds:** `APPROVED_LAB_ALLOWLIST` intentionally restricts lab-threshold queries to clinically standard cutoffs; arbitrary thresholds are refused under `approved_templates`.
+5. **2-letter surnames:** Word-boundary leak matching can false-positive on short English words in prose reports.
+6. **Out-of-scope features:** Authentication, RBAC, per-user query budgets, central audit logs, DP noise, dashboard, cloud hosting.
+7. **Old outer archives outside repo:** User-created `clinical-platform.zip` and `clinical-platform-public.zip` in the parent workspace contain `.git/` and old keys; do **not** upload or share them (delete manually once `clinical-platform-final.zip` is confirmed). Because keys inside those outer archives were previously shared externally, local keys were rotated; Git history itself never contained any key or dataset.
 
-## Exact Final Execution Instructions
+## Final Execution Instructions
 
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\pip.exe install -r requirements.txt
+.\.venv\Scripts\python.exe scripts\check_repo_clean.py
 .\.venv\Scripts\ruff.exe check .
 .\.venv\Scripts\ruff.exe format --check .
 .\.venv\Scripts\pytest.exe -v

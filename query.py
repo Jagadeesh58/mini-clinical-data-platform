@@ -36,6 +36,7 @@ def main(argv: list[str] | None = None) -> int:
         "--min-age", type=int, default=None, help="Minimum age at first drug start."
     )
     parser.add_argument("--lab", default=None, help="LOINC lab code (e.g. 4548-4).")
+    parser.add_argument("--unit", default=None, help="Expected canonical lab unit (e.g. %%).")
     parser.add_argument("--op", default=None, help="Comparison operator: >, >=, <, <=, =.")
     parser.add_argument("--threshold", default=None, help="Numeric threshold (max 1 decimal).")
     parser.add_argument(
@@ -64,6 +65,7 @@ def main(argv: list[str] | None = None) -> int:
             comparison=args.op,
             threshold=args.threshold,
             later_than_first_drug_start=args.later_than_start,
+            unit=args.unit,
         )
         guard = QueryGuard(history_dir=args.history_dir, policy=args.policy)
         result = guard.run_guarded_query(args.db, query)

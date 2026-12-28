@@ -36,6 +36,7 @@ class CohortRequest(BaseModel):
     drug: str | None = None
     min_age_at_first_start: int | None = None
     lab_code: str | None = None
+    unit: str | None = None
     comparison: str | None = None
     threshold: float | int | str | None = None
     later_than_first_drug_start: bool = False
@@ -79,6 +80,7 @@ def create_app(
             comparison=payload.comparison,
             threshold=payload.threshold,
             later_than_first_drug_start=payload.later_than_first_drug_start,
+            unit=payload.unit,
         )
         return app.state.guard.run_guarded_query(app.state.db_path, query)
 

@@ -4,10 +4,10 @@ A clean, privacy-preserving clinical data pipeline that transforms four raw Synt
 
 - Complete row reconciliation (`rows_read == rows_kept + rows_removed_or_rejected`) and a 3-column rejection log (`file`, `row_number`, `rule`).
 - An independent stdlib `csv` cross-check sharing no code with the pipeline.
-- HMAC-SHA256 pseudonymization, fixed non-zero per-patient date shifting, pre-shift age computation capped at `90+`, and private temp directory cleanup even on failure.
-- A shared query guard (`pipeline/guard.py`) backed by **transactional SQLite** (`state/history.sqlite`, `BEGIN IMMEDIATE`, WAL, `synchronous=FULL`, keyed HMAC-SHA256 member fingerprints) enforcing small-cell (`0..9`), complement (`1..9`), pairwise set-difference (`A - B` / `B - A` in `1..9`), and a default **`approved_templates`** release policy across both CLI (`query.py`) and localhost API (`api.py`).
-- A one-page release certificate (`out/certificate.md` + `out/certificate.json`) with an HMAC-SHA256 signature that lets the key holder detect changes (`python -m pipeline.certificate --cert out/certificate.json --key state/hmac.key --out out`; also recalculates actual DuckDB & rejection-log SHA-256 hashes and verifies exact Markdown match — not a public signature that judges can verify on their own), plus a one-pass `DISTINCT`-column leak scanner covering the DuckDB database, rejection log, certificate, and live API responses.
-- Zero-setup adversarial demo (`python demo_bad_inputs.py`) and GitHub Actions CI (`.github/workflows/ci.yml`).
+- HMAC-SHA256 pseudonymization, fixed non-zero per-patient date shifting, pre-shift age computation capped at `90+`, atomic cross-process key creation (`os.link` + `fsync`), and private temp directory cleanup even on failure.
+- A shared query guard (`pipeline/guard.py`) backed by **transactional SQLite** (`state/history.sqlite`, `BEGIN IMMEDIATE`, WAL, `synchronous=FULL`, keyed HMAC-SHA256 member fingerprints) enforcing small-cell (`0..9`), complement (`1..9`), pairwise set-difference (`A - B` / `B - A` in `1..9`), and a default **`approved_templates`** release policy (official research query + single-filter counts + coarse allowlisted lab-threshold queries like HbA1c `4548-4 > 6.5%`) across both CLI (`query.py`) and localhost API (`api.py`).
+- A one-page release certificate (`out/certificate.md` + `out/certificate.json`, schema version `1.0`) with strict schema/type/path validation and an HMAC-SHA256 signature that lets the key holder detect changes (`python -m pipeline.certificate --cert out/certificate.json --key state/hmac.key --out out`; also recalculates actual DuckDB & rejection-log SHA-256 hashes and verifies exact Markdown match — not a public signature that judges can verify on their own), plus a one-pass `DISTINCT`-column leak scanner covering the DuckDB database, rejection log, certificate, and live API responses.
+- Zero-setup adversarial demo (`python demo_bad_inputs.py`), repository hygiene check (`scripts/check_repo_clean.py`), and GitHub Actions CI (`.github/workflows/ci.yml`).
 
 ## Requirements
 
@@ -67,6 +67,9 @@ python3 -m venv .venv
   --op ">" `
   --threshold 5.7 `
   --later-than-start
+
+# Approved allowlisted lab-threshold count query (HbA1c > 6.5%):
+.\.venv\Scripts\python.exe query.py --lab 4548-4 --unit "%" --op ">" --threshold 6.5
 ```
 
 ### Localhost API (`api.py`)
@@ -99,6 +102,7 @@ Refused queries return HTTP `403` with the identical message `Query refused to p
 ## Tests & Lint
 
 ```powershell
+.\.venv\Scripts\python.exe scripts\check_repo_clean.py
 .\.venv\Scripts\ruff.exe check .
 .\.venv\Scripts\ruff.exe format --check .
 .\.venv\Scripts\pytest.exe -v
@@ -108,19 +112,20 @@ Refused queries return HTTP `403` with the identical message `Query refused to p
 
 ## Clean-Clone Verification
 
-Verified from a fresh `git clone` on Windows (Python 3.11.9) with a separate synthetic dataset (`seed=777`, `extra_patients=15`):
+Verified from a fresh `git clone` / clean source-only extraction on Windows (Python 3.11.9):
 
-- `run.py --data <alt_dataset>` runtime: **5.9s** (`status: published`, `verification: MATCH`, `leak_scan: PASS`, `research_count: 38`, all 4 files reconciled)
-- `query.py` matched `38` through the shared guard
-- `ruff check .`: passed
-- `pytest -q`: **35 passed**
+- `scripts/check_repo_clean.py`: **CLEAN** (0 forbidden files or secret patterns)
+- `ruff check .` & `ruff format --check .`: passed
+- `pytest -v`: **37 passed, 1 warning** (Starlette `httpx`/`httpx2` deprecation warning)
+- `demo_bad_inputs.py`: **10/10 PASS**
 
 ## Real Coherent Data Set Results
 
 Dataset stored **outside** the repository at `C:\data\coherent-clinical-data-csv` (never committed):
 
-- **Research answer:** **`66`** distinct patients (`verification: MATCH` between DuckDB SQL on shifted pseudonyms and independent stdlib `csv` check; `leak_scan: PASS`; `research_query_recorded: true`)
-- **Runtime:** **172.32s** (full 1.89M rows: validate, clean, bulk `COPY`, verify, 7 attacks, signed certificate, leak scan, atomic publish)
+- **Research answer:** **`66`** distinct patients (`verification: MATCH` between DuckDB SQL on shifted pseudonyms and independent stdlib `csv` check; `leak_scan: PASS`; `research_query_recorded: true`; certificate `VALID` after key rotation)
+- **Runtime:** **164.99s** (full 1.89M rows: validate, clean, bulk `COPY`, verify, 7 attacks, signed certificate, leak scan, atomic publish)
+- **Approved lab-threshold query check:** `--lab 4548-4 --unit "%" --op ">" --threshold 6.5` → **`84`** patients (isolated temp history); unapproved cutoff `6.3` refused identically; incompatible unit `mmol/mol` rejected cleanly.
 - **Reconciliation:**
   - `patients.csv`: `3,539` read = `3,539` kept + `0` removed/rejected (`changed: 0`)
   - `conditions.csv`: `35,874` read = `35,874` kept + `0` removed/rejected (`changed: 0`)

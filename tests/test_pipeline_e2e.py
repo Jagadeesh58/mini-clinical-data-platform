@@ -111,6 +111,46 @@ def test_full_run_publishes_certificate_and_clean_log(fake_data_dir: Path, tmp_p
     ok, _ = verify_certificate_integrity(cert_json, key_file, out_dir=out_dir)
     assert ok is False
 
+    # 8. Incorrect hash length / non-hex hash
+    bad_hash = json.loads(orig_cert)
+    bad_hash["output_file_hashes"]["clinical.duckdb"] = "abcd"
+    cert_json.write_text(json.dumps(bad_hash), encoding="utf-8")
+    ok, _ = verify_certificate_integrity(cert_json, key_file, out_dir=out_dir)
+    assert ok is False
+
+    # 9. Missing required field
+    missing_field = json.loads(orig_cert)
+    del missing_field["dataset_hash"]
+    cert_json.write_text(json.dumps(missing_field), encoding="utf-8")
+    ok, _ = verify_certificate_integrity(cert_json, key_file, out_dir=out_dir)
+    assert ok is False
+
+    # 10. Invalid field type (bool masquerading as int / wrong schema_version)
+    bad_type = json.loads(orig_cert)
+    bad_type["reconciliation"][0]["rows_read"] = True
+    cert_json.write_text(json.dumps(bad_type), encoding="utf-8")
+    ok, _ = verify_certificate_integrity(cert_json, key_file, out_dir=out_dir)
+    assert ok is False
+
+    bad_ver = json.loads(orig_cert)
+    bad_ver["schema_version"] = "9.9"
+    cert_json.write_text(json.dumps(bad_ver), encoding="utf-8")
+    ok, _ = verify_certificate_integrity(cert_json, key_file, out_dir=out_dir)
+    assert ok is False
+
+    # 11. Unexpected file path / traversal & extra top-level field
+    traversal = json.loads(orig_cert)
+    traversal["output_file_hashes"]["../evil.duckdb"] = "0" * 64
+    cert_json.write_text(json.dumps(traversal), encoding="utf-8")
+    ok, _ = verify_certificate_integrity(cert_json, key_file, out_dir=out_dir)
+    assert ok is False
+
+    extra_field = json.loads(orig_cert)
+    extra_field["unexpected"] = "nope"
+    cert_json.write_text(json.dumps(extra_field), encoding="utf-8")
+    ok, _ = verify_certificate_integrity(cert_json, key_file, out_dir=out_dir)
+    assert ok is False
+
 
 def test_run_records_research_query_blocking_diff_attack(
     fake_data_dir: Path, tmp_path: Path
