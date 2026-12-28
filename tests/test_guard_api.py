@@ -82,7 +82,7 @@ def test_guard_blocks_small_complement_pairwise_swap_and_restart(tmp_path: Path)
 
 
 def test_three_query_attack_bypasses_pairwise_guard_honestly(tmp_path: Path) -> None:
-    guard = QueryGuard(tmp_path / "hist_3q")
+    guard = QueryGuard(tmp_path / "hist_3q", policy="pairwise")
     p = {f"P{i}" for i in range(10)}
     q = {f"Q{i}" for i in range(10)}
     m = {f"M{i}" for i in range(10)}
@@ -96,6 +96,82 @@ def test_three_query_attack_bypasses_pairwise_guard_honestly(tmp_path: Path) -> 
     assert (c1, c2, c3) == (20, 20, 21)
     # 2*N - (c1 + c2 + c3) == 1 recovers the single target patient.
     assert 2 * n_total - (c1 + c2 + c3) == 1
+
+
+def test_approved_templates_blocks_arbitrary_multi_filter(
+    fake_data_dir: Path, tmp_path: Path
+) -> None:
+    db = _publish_fake(fake_data_dir, tmp_path)
+    hist = tmp_path / "tmpl_hist"
+    guard = QueryGuard(hist, policy="approved_templates")
+
+    # Single-filter count is allowed.
+    res_single = guard.run_guarded_query(db, validate_cohort_query(diagnosis_code="44054006"))
+    assert res_single["count"] >= 10
+
+    # Arbitrary multi-filter combination (not the official research template) is refused.
+    arb = validate_cohort_query(
+        diagnosis_code="44054006",
+        drug="metformin",
+        min_age_at_first_start=18,
+        lab_code="4548-4",
+        comparison=">",
+        threshold=5.8,
+        later_than_first_drug_start=True,
+    )
+    with pytest.raises(QueryRefusedError, match=REFUSAL_MESSAGE):
+        guard.run_guarded_query(db, arb)
+
+
+def test_concurrent_sqlite_guard_threads_and_processes(tmp_path: Path) -> None:
+    """Two overlapping sets differing by 1 submitted concurrently: exactly one wins."""
+    import concurrent.futures
+    import subprocess
+    import sys
+
+    hist = tmp_path / "conc_threads"
+    set_a = {f"p{i}" for i in range(20)}
+    set_b = set_a | {"p20"}  # Diff = 1 from set_a!
+
+    def _submit(members: set[str]) -> str:
+        g = QueryGuard(hist, policy="pairwise", timeout=15.0)
+        try:
+            g.evaluate_and_record("conc_ds", 60, members)
+            return "ok"
+        except QueryRefusedError:
+            return "refused"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_submit, set_a), pool.submit(_submit, set_b)]
+        outcomes = sorted(f.result() for f in futs)
+    assert outcomes == ["ok", "refused"]
+
+    # Cross-process concurrency check using two real Python subprocesses.
+    proc_hist = tmp_path / "conc_procs"
+    script = (
+        "import sys; from pathlib import Path; "
+        "from pipeline.guard import QueryGuard, QueryRefusedError; "
+        "g = QueryGuard(Path(sys.argv[1]), policy='pairwise', timeout=15.0); "
+        "s = {f'p{i}' for i in range(20)} | ({'p20'} if sys.argv[2] == 'b' else set()); "
+        "print('ok' if (g.evaluate_and_record('pd', 60, s) >= 10) else 'bad')"
+    )
+    p1 = subprocess.Popen(
+        [sys.executable, "-c", script, str(proc_hist), "a"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p2 = subprocess.Popen(
+        [sys.executable, "-c", script, str(proc_hist), "b"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    o1, _ = p1.communicate(timeout=30)
+    o2, _ = p2.communicate(timeout=30)
+    codes = sorted([p1.returncode, p2.returncode])
+    assert codes == [0, 1]
+    assert ("ok" in o1) != ("ok" in o2)
 
 
 def test_api_endpoints_and_safe_errors(fake_data_dir: Path, tmp_path: Path) -> None:

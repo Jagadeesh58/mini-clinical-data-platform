@@ -14,11 +14,13 @@ DEFAULT_REJECTION_LOG_NAME = "rejection_log.csv"
 DEFAULT_CERT_MD_NAME = "certificate.md"
 DEFAULT_CERT_JSON_NAME = "certificate.json"
 
-DEFAULT_AS_OF = date(2026, 12, 31)
+DEFAULT_AS_OF: date | None = None
 MIN_COHORT_COUNT = 10
 AGE_CAP = 90
 SUPPRESSED_LABEL = "suppressed"
 REFUSAL_MESSAGE = "Query refused to protect patient privacy."
+DEFAULT_GUARD_POLICY = "approved_templates"
+DEFAULT_SQLITE_TIMEOUT = 10.0
 
 # Canonical required files and required columns (Synthea / Coherent layout).
 REQUIRED_FILES: dict[str, tuple[str, ...]] = {

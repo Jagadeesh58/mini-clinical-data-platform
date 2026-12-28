@@ -106,7 +106,7 @@ def _ind_age_years(birth: date, event: date) -> int:
     return event.year - birth.year - ((event.month, event.day) < (birth.month, birth.day))
 
 
-def independent_research_count(data_dir: Path, as_of: date = date(2026, 12, 31)) -> int:
+def independent_research_count(data_dir: Path, as_of: date | None = None) -> int:
     """Compute the research question directly from raw CSVs using stdlib csv only.
 
     Shares NO code with pipeline.ingest, pipeline.clean, pipeline.privacy, or pipeline.guard.
@@ -138,7 +138,7 @@ def independent_research_count(data_dir: Path, as_of: date = date(2026, 12, 31))
             bvals = {r.get("BIRTHDATE", "") for r in rows}
             raw_b = next(iter(bvals)) if len(bvals) == 1 else ""
         bd = _ind_parse_date(raw_b)
-        birth_dates[pid] = bd if (bd is not None and bd <= as_of) else None
+        birth_dates[pid] = bd if (bd is not None and (as_of is None or bd <= as_of)) else None
 
     # 2. Conditions: SNOMED 44054006 from any valid date
     diabetes_patients: set[str] = set()
@@ -156,17 +156,12 @@ def independent_research_count(data_dir: Path, as_of: date = date(2026, 12, 31))
             if pid not in birth_dates:
                 continue
             sd = _ind_parse_date(row[hidx["START"]] if hidx["START"] < len(row) else "")
-            if sd is None or sd > as_of:
+            if sd is None or (as_of is not None and sd > as_of):
                 continue
             bd = birth_dates[pid]
             if bd is not None and sd < bd:
                 continue
-            if "STOP" in hidx and hidx["STOP"] < len(row):
-                stop_raw = row[hidx["STOP"]].strip()
-                if stop_raw:
-                    ed = _ind_parse_date(stop_raw)
-                    if ed is None or ed > as_of or (bd is not None and ed < bd):
-                        continue
+            # Invalid, future, before-birth, or pre-start STOP dates are blanked and row is kept.
             code = row[hidx["CODE"]].strip() if hidx["CODE"] < len(row) else ""
             if code == "44054006":
                 diabetes_patients.add(pid)
@@ -187,17 +182,12 @@ def independent_research_count(data_dir: Path, as_of: date = date(2026, 12, 31))
             if pid not in birth_dates:
                 continue
             sd = _ind_parse_date(row[hidx["START"]] if hidx["START"] < len(row) else "")
-            if sd is None or sd > as_of:
+            if sd is None or (as_of is not None and sd > as_of):
                 continue
             bd = birth_dates[pid]
             if bd is not None and sd < bd:
                 continue
-            if "STOP" in hidx and hidx["STOP"] < len(row):
-                stop_raw = row[hidx["STOP"]].strip()
-                if stop_raw:
-                    ed = _ind_parse_date(stop_raw)
-                    if ed is None or ed > as_of or (bd is not None and ed < bd):
-                        continue
+            # Invalid, future, before-birth, or pre-start STOP dates are blanked and row is kept.
             desc = row[hidx["DESCRIPTION"]] if hidx["DESCRIPTION"] < len(row) else ""
             if _ind_has_metformin(desc):
                 prev = first_metformin.get(pid)
@@ -234,7 +224,7 @@ def independent_research_count(data_dir: Path, as_of: date = date(2026, 12, 31))
             if code != "4548-4":
                 continue
             obs_dt = _ind_parse_date(row[hidx["DATE"]] if hidx["DATE"] < len(row) else "")
-            if obs_dt is None or obs_dt > as_of:
+            if obs_dt is None or (as_of is not None and obs_dt > as_of):
                 continue
             bd = birth_dates[pid]
             if bd is not None and obs_dt < bd:
@@ -508,12 +498,12 @@ def run_attack_suite() -> list[dict[str, Any]]:
             }
         )
 
-        # 6. Three-query inclusion-exclusion attack (honest known limit of pairwise guard)
+        # 6. Three-query inclusion-exclusion attack (honest known limit of pairwise policy)
         # Partition N = 31 into P(10), Q(10), M(10), t(1).
         # Q1 = P U M (20), Q2 = Q U M (20), Q3 = P U Q U {t} (21).
         # Every pairwise diff >= 10, every count >= 20, every complement >= 10,
         # yet 2*N - (|Q1| + |Q2| + |Q3|) = 62 - 61 = 1 recovers |{t}|!
-        g = QueryGuard(hist / "three_query")
+        g = QueryGuard(hist / "three_query", policy="pairwise")
         set_p = {f"P{i}" for i in range(10)}
         set_q = {f"Q{i}" for i in range(10)}
         set_m = {f"M{i}" for i in range(10)}
@@ -529,7 +519,23 @@ def run_attack_suite() -> list[dict[str, Any]]:
                 "name": "three_query_pairwise_bypass",
                 "expected": "known_limit",
                 "actual": "succeeded_known_limit" if succeeded else "blocked",
-                "ok": True,  # Documented honest limitation, not a failed guard guarantee.
+                "ok": True,  # Documented honest limitation of pairwise mode.
+            }
+        )
+
+        # 7. Default approved_templates policy rejects unapproved multi-filter query shapes.
+        from pipeline.guard import is_approved_template, validate_cohort_query
+
+        arbitrary = validate_cohort_query(
+            diagnosis_code="44054006", drug="lisinopril", min_age_at_first_start=40
+        )
+        blocked_template = not is_approved_template(arbitrary)
+        results.append(
+            {
+                "name": "unapproved_multi_filter_template",
+                "expected": "blocked",
+                "actual": "blocked" if blocked_template else "allowed",
+                "ok": blocked_template,
             }
         )
 

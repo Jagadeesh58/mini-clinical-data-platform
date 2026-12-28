@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from config import DEFAULT_DB_NAME, DEFAULT_OUT_DIR, DEFAULT_STATE_DIR
+from config import DEFAULT_DB_NAME, DEFAULT_GUARD_POLICY, DEFAULT_OUT_DIR, DEFAULT_STATE_DIR
 from pipeline.guard import (
     QueryGuard,
     QueryRefusedError,
@@ -39,6 +39,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--op", default=None, help="Comparison operator: >, >=, <, <=, =.")
     parser.add_argument("--threshold", default=None, help="Numeric threshold (max 1 decimal).")
     parser.add_argument(
+        "--policy",
+        choices=("approved_templates", "pairwise"),
+        default=DEFAULT_GUARD_POLICY,
+        help="Disclosure policy (default: approved_templates).",
+    )
+    parser.add_argument(
         "--later-than-start",
         action="store_true",
         help="Require lab date strictly later than first drug start date.",
@@ -59,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
             threshold=args.threshold,
             later_than_first_drug_start=args.later_than_start,
         )
-        guard = QueryGuard(history_dir=args.history_dir)
+        guard = QueryGuard(history_dir=args.history_dir, policy=args.policy)
         result = guard.run_guarded_query(args.db, query)
     except QueryRefusedError as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)

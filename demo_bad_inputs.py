@@ -147,7 +147,7 @@ def main() -> int:
 
         # 4. Query guard attacks (single-patient, complement, swap across restart)
         g_hist = root / "guard_hist"
-        g = QueryGuard(g_hist)
+        g = QueryGuard(g_hist, policy="pairwise")
         try:
             g.evaluate_and_record("demo", 60, {"p1"})
             single_blocked = False
@@ -164,7 +164,7 @@ def main() -> int:
 
         base = {f"p{i}" for i in range(20)}
         g.evaluate_and_record("demo", 60, base)
-        g_restart = QueryGuard(g_hist)
+        g_restart = QueryGuard(g_hist, policy="pairwise")
         try:
             g_restart.evaluate_and_record("demo", 60, (base - {"p0"}) | {"p30"})
             swap_blocked = False
@@ -179,8 +179,8 @@ def main() -> int:
             )
         )
 
-        # 5. Honest known limit: 3-query inclusion-exclusion bypasses pairwise guard
-        g3 = QueryGuard(root / "guard_3q")
+        # 5. Honest known limit of pairwise policy: 3-query inclusion-exclusion bypass
+        g3 = QueryGuard(root / "guard_3q", policy="pairwise")
         p = {f"P{i}" for i in range(10)}
         q = {f"Q{i}" for i in range(10)}
         m = {f"M{i}" for i in range(10)}
@@ -195,6 +195,22 @@ def main() -> int:
                 "known_limit(1)",
                 f"recovered={recovered}",
                 recovered == 1,
+            )
+        )
+
+        # 6. Default approved_templates policy blocks arbitrary multi-filter queries
+        from pipeline.guard import is_approved_template, validate_cohort_query
+
+        arbitrary = validate_cohort_query(
+            diagnosis_code="44054006", drug="lisinopril", min_age_at_first_start=40
+        )
+        tmpl_blocked = not is_approved_template(arbitrary)
+        results.append(
+            _run_case(
+                "unapproved_multi_filter_blocked",
+                "blocked",
+                "blocked" if tmpl_blocked else "allowed",
+                tmpl_blocked,
             )
         )
 

@@ -5,8 +5,8 @@ A clean, privacy-preserving clinical data pipeline that transforms four raw Synt
 - Complete row reconciliation (`rows_read == rows_kept + rows_removed_or_rejected`) and a 3-column rejection log (`file`, `row_number`, `rule`).
 - An independent stdlib `csv` cross-check sharing no code with the pipeline.
 - HMAC-SHA256 pseudonymization, fixed non-zero per-patient date shifting, pre-shift age computation capped at `90+`, and private temp directory cleanup even on failure.
-- A shared query guard (`pipeline/guard.py`) enforcing small-cell (`0..9`), complement (`1..9`), and pairwise set-difference (`A - B` / `B - A` in `1..9`) protections across both CLI (`query.py`) and localhost API (`api.py`).
-- A one-page release certificate (`out/certificate.md` + `out/certificate.json`) with an HMAC-SHA256 signature that lets the key holder detect changes (`python -m pipeline.certificate --cert out/certificate.json --key state/hmac.key`; not a public signature that judges can verify on their own), plus a one-pass `DISTINCT`-column leak scanner covering the DuckDB database, rejection log, certificate, and live API responses.
+- A shared query guard (`pipeline/guard.py`) backed by **transactional SQLite** (`state/history.sqlite`, `BEGIN IMMEDIATE`, WAL, `synchronous=FULL`, keyed HMAC-SHA256 member fingerprints) enforcing small-cell (`0..9`), complement (`1..9`), pairwise set-difference (`A - B` / `B - A` in `1..9`), and a default **`approved_templates`** release policy across both CLI (`query.py`) and localhost API (`api.py`).
+- A one-page release certificate (`out/certificate.md` + `out/certificate.json`) with an HMAC-SHA256 signature that lets the key holder detect changes (`python -m pipeline.certificate --cert out/certificate.json --key state/hmac.key --out out`; also recalculates actual DuckDB & rejection-log SHA-256 hashes and verifies exact Markdown match — not a public signature that judges can verify on their own), plus a one-pass `DISTINCT`-column leak scanner covering the DuckDB database, rejection log, certificate, and live API responses.
 - Zero-setup adversarial demo (`python demo_bad_inputs.py`) and GitHub Actions CI (`.github/workflows/ci.yml`).
 
 ## Requirements
@@ -42,10 +42,12 @@ python3 -m venv .venv
    .\.venv\Scripts\python.exe run.py --data C:\path\to\coherent-clinical-data-csv
    ```
    Optional flags:
-   - `--out <dir>` (default: `out/`)
-   - `--key <path>` (default: `state/hmac.key`, auto-generated and git-ignored)
-   - `--history-dir <dir>` (default: `state/`, stores per-dataset query history)
-   - `--as-of YYYY-MM-DD` (default: `2026-12-31`)
+   - `--out <dir>` (default: `out/`; validated safe before work and requires `.clinical_platform_out` marker on non-empty dirs)
+   - `--key <path>` (default: `state/hmac.key`, auto-generated 32-byte key, validated hex, git-ignored)
+   - `--history-dir <dir>` (default: `state/`, stores transactional SQLite `history.sqlite` outside `out/`)
+   - `--as-of YYYY-MM-DD` (default: none — accept all valid calendar dates)
+
+   **Key rotation:** Rotating `state/hmac.key` changes pseudonyms, date offsets, and certificate HMACs. Delete stale `state/` and `out/` outputs, then rerun `python run.py --data <folder>` to generate a fresh key, DB, history, and certificate.
 
    Outputs in `out/` (git-ignored):
    - `clinical.duckdb` — pseudonymized, date-shifted clean store
@@ -98,9 +100,10 @@ Refused queries return HTTP `403` with the identical message `Query refused to p
 
 ```powershell
 .\.venv\Scripts\ruff.exe check .
+.\.venv\Scripts\ruff.exe format --check .
 .\.venv\Scripts\pytest.exe -v
 .\.venv\Scripts\python.exe demo_bad_inputs.py
-.\.venv\Scripts\python.exe -m pipeline.certificate --cert out\certificate.json --key state\hmac.key
+.\.venv\Scripts\python.exe -m pipeline.certificate --cert out\certificate.json --key state\hmac.key --out out
 ```
 
 ## Clean-Clone Verification
@@ -110,14 +113,14 @@ Verified from a fresh `git clone` on Windows (Python 3.11.9) with a separate syn
 - `run.py --data <alt_dataset>` runtime: **5.9s** (`status: published`, `verification: MATCH`, `leak_scan: PASS`, `research_count: 38`, all 4 files reconciled)
 - `query.py` matched `38` through the shared guard
 - `ruff check .`: passed
-- `pytest -q`: **29 passed**
+- `pytest -q`: **35 passed**
 
 ## Real Coherent Data Set Results
 
 Dataset stored **outside** the repository at `C:\data\coherent-clinical-data-csv` (never committed):
 
 - **Research answer:** **`66`** distinct patients (`verification: MATCH` between DuckDB SQL on shifted pseudonyms and independent stdlib `csv` check; `leak_scan: PASS`; `research_query_recorded: true`)
-- **Runtime:** **288.51s** (full 1.89M rows: validate, clean, bulk `COPY`, verify, attack suite, certificate, leak scan, atomic publish)
+- **Runtime:** **172.32s** (full 1.89M rows: validate, clean, bulk `COPY`, verify, 7 attacks, signed certificate, leak scan, atomic publish)
 - **Reconciliation:**
   - `patients.csv`: `3,539` read = `3,539` kept + `0` removed/rejected (`changed: 0`)
   - `conditions.csv`: `35,874` read = `35,874` kept + `0` removed/rejected (`changed: 0`)

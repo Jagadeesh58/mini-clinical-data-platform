@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
+import secrets
+import sqlite3
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -14,6 +18,8 @@ import duckdb
 
 from config import (
     AGE_CAP,
+    DEFAULT_GUARD_POLICY,
+    DEFAULT_SQLITE_TIMEOUT,
     MIN_COHORT_COUNT,
     REFUSAL_MESSAGE,
     RESEARCH_DIAGNOSIS_CODE,
@@ -191,11 +197,7 @@ def execute_cohort_ids(con: duckdb.DuckDBPyConnection, query: CohortQuery) -> se
     where_params: list[Any] = []
 
     if query.diagnosis_code is not None:
-        ctes.append(
-            "diag AS ("
-            "  SELECT DISTINCT patient_id FROM conditions WHERE code = ?"
-            ")"
-        )
+        ctes.append("diag AS (  SELECT DISTINCT patient_id FROM conditions WHERE code = ?)")
         cte_params.append(query.diagnosis_code)
         joins.append("INNER JOIN diag ON diag.patient_id = base.patient_id")
 
@@ -272,9 +274,7 @@ def execute_cohort_ids(con: duckdb.DuckDBPyConnection, query: CohortQuery) -> se
                 cte_params.append(query.lab_code)
             else:
                 ctes.append(
-                    "lab_match AS ("
-                    "  SELECT DISTINCT patient_id FROM observations WHERE code = ?"
-                    ")"
+                    "lab_match AS (  SELECT DISTINCT patient_id FROM observations WHERE code = ?)"
                 )
                 cte_params.append(query.lab_code)
         joins.append("INNER JOIN lab_match ON lab_match.patient_id = base.patient_id")
@@ -296,46 +296,124 @@ def unguarded_research_count(db_path: Path) -> int:
         con.close()
 
 
-def _hash_member(patient_id: str) -> str:
-    return hashlib.sha256(f"hist:{patient_id}".encode()).hexdigest()[:24]
+_ALLOWED_POLICIES = frozenset({"approved_templates", "pairwise"})
+
+
+def is_approved_template(query: CohortQuery) -> bool:
+    """Return True if query matches the official research template or a single-filter count."""
+    if query.canonical_dict() == default_research_query().canonical_dict():
+        return True
+    has_diag = query.diagnosis_code is not None
+    has_drug = query.drug is not None
+    has_lab = query.lab_code is not None
+    single_dim = (int(has_diag) + int(has_drug) + int(has_lab)) == 1
+    no_extra_slicing = (
+        query.min_age_at_first_start is None
+        and query.comparison is None
+        and query.threshold is None
+        and not query.later_than_first_drug_start
+    )
+    return single_dim and no_extra_slicing
+
+
+def _load_or_create_history_key(history_dir: Path) -> bytes:
+    """Load or generate a dedicated HMAC key for query-history member fingerprints."""
+    history_dir.mkdir(parents=True, exist_ok=True)
+    key_path = history_dir / "history.key"
+    if key_path.is_file():
+        raw = key_path.read_text(encoding="ascii").strip()
+        key = bytes.fromhex(raw)
+        if len(key) < 32:
+            raise ValueError("History HMAC key must be at least 32 bytes.")
+        return key
+    key = secrets.token_bytes(32)
+    key_path.write_text(key.hex() + "\n", encoding="ascii")
+    try:
+        key_path.chmod(0o600)
+    except OSError:
+        pass
+    return key
+
+
+def _fingerprint_member(patient_id: str, key: bytes) -> str:
+    return hmac.new(key, f"hist:{patient_id}".encode(), hashlib.sha256).hexdigest()[:24]
+
+
+def _query_fingerprint(query_dict: dict[str, Any] | None, key: bytes) -> str:
+    raw = json.dumps(query_dict or {}, sort_keys=True, separators=(",", ":")).encode()
+    return hmac.new(key, b"q:" + raw, hashlib.sha256).hexdigest()[:24]
 
 
 class QueryGuard:
-    """Enforces small-cell, complement, and pairwise set-difference protections."""
+    """Transactional SQLite query guard with approved-template policy and keyed fingerprints."""
 
-    def __init__(self, history_dir: Path, min_count: int = MIN_COHORT_COUNT) -> None:
+    def __init__(
+        self,
+        history_dir: Path,
+        min_count: int = MIN_COHORT_COUNT,
+        *,
+        policy: str = DEFAULT_GUARD_POLICY,
+        timeout: float = DEFAULT_SQLITE_TIMEOUT,
+        history_key: bytes | None = None,
+    ) -> None:
+        if policy not in _ALLOWED_POLICIES:
+            raise ValueError(f"Unsupported guard policy: {policy}")
         self.history_dir = history_dir
         self.min_count = min_count
+        self.policy = policy
+        self.timeout = timeout
+        self._explicit_key = history_key
 
-    def history_file(self, dataset_hash: str) -> Path:
-        safe_hash = re.sub(r"[^a-f0-9]", "", dataset_hash.lower())[:32] or "unknown"
-        return self.history_dir / f"history_{safe_hash}.json"
+    def history_db_path(self) -> Path:
+        return self.history_dir / "history.sqlite"
 
-    def _load_history(self, dataset_hash: str) -> list[set[str]]:
-        path = self.history_file(dataset_hash)
-        if not path.is_file():
-            return []
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return [set(entry) for entry in data.get("queries", [])]
-
-    def _save_history(self, dataset_hash: str, history: list[set[str]]) -> None:
+    def _connect(self) -> sqlite3.Connection:
         self.history_dir.mkdir(parents=True, exist_ok=True)
-        path = self.history_file(dataset_hash)
-        payload = {
-            "dataset_hash": dataset_hash,
-            "queries": [sorted(entry) for entry in history],
-        }
-        tmp_path = path.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(payload), encoding="utf-8")
-        tmp_path.replace(path)
+        con = sqlite3.connect(
+            str(self.history_db_path()),
+            timeout=self.timeout,
+            isolation_level=None,
+        )
+        con.execute(f"PRAGMA busy_timeout = {int(self.timeout * 1000)}")
+        con.execute("PRAGMA journal_mode = WAL")
+        con.execute("PRAGMA synchronous = FULL")
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS released_queries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dataset_hash TEXT NOT NULL,
+                query_hash TEXT NOT NULL,
+                released_count INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS query_members (
+                query_id INTEGER NOT NULL,
+                member_fp TEXT NOT NULL,
+                PRIMARY KEY (query_id, member_fp)
+            )
+            """
+        )
+        con.execute("CREATE INDEX IF NOT EXISTS idx_rq_dataset ON released_queries (dataset_hash)")
+        return con
+
+    def _get_key(self) -> bytes:
+        if self._explicit_key is not None:
+            return self._explicit_key
+        return _load_or_create_history_key(self.history_dir)
 
     def evaluate_and_record(
         self,
         dataset_hash: str,
         total_population: int,
         member_ids: set[str],
+        *,
+        query_meta: dict[str, Any] | None = None,
     ) -> int:
-        """Apply all guard checks against persisted history; record and return count if safe."""
+        """Atomically enforce privacy checks and record released query in SQLite."""
         count = len(member_ids)
         # Rule 1: refuse counts from 0 to min_count - 1 (0..9).
         if count < self.min_count:
@@ -346,21 +424,54 @@ class QueryGuard:
         if 1 <= remaining < self.min_count:
             raise QueryRefusedError()
 
-        # Rule 3: refuse if A - B or B - A has 1 to min_count - 1 (1..9) patients.
-        hashed_a = {_hash_member(pid) for pid in member_ids}
-        history = self._load_history(dataset_hash)
-        for hashed_b in history:
-            diff_ab = len(hashed_a - hashed_b)
-            diff_ba = len(hashed_b - hashed_a)
-            if (1 <= diff_ab < self.min_count) or (1 <= diff_ba < self.min_count):
-                raise QueryRefusedError()
+        key = self._get_key()
+        fps_a = {_fingerprint_member(pid, key) for pid in member_ids}
+        q_hash = _query_fingerprint(query_meta, key)
 
-        history.append(hashed_a)
-        self._save_history(dataset_hash, history)
+        con = self._connect()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                rows = con.execute(
+                    "SELECT id FROM released_queries WHERE dataset_hash = ?",
+                    (dataset_hash,),
+                ).fetchall()
+                for (qid,) in rows:
+                    m_rows = con.execute(
+                        "SELECT member_fp FROM query_members WHERE query_id = ?",
+                        (qid,),
+                    ).fetchall()
+                    fps_b = {r[0] for r in m_rows}
+                    diff_ab = len(fps_a - fps_b)
+                    diff_ba = len(fps_b - fps_a)
+                    if (1 <= diff_ab < self.min_count) or (1 <= diff_ba < self.min_count):
+                        raise QueryRefusedError()
+
+                now_iso = datetime.now(UTC).isoformat(timespec="seconds")
+                cur = con.execute(
+                    "INSERT INTO released_queries "
+                    "(dataset_hash, query_hash, released_count, created_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (dataset_hash, q_hash, count, now_iso),
+                )
+                qid_new = cur.lastrowid
+                con.executemany(
+                    "INSERT INTO query_members (query_id, member_fp) VALUES (?, ?)",
+                    [(qid_new, fp) for fp in sorted(fps_a)],
+                )
+                con.execute("COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
+        finally:
+            con.close()
         return count
 
     def run_guarded_query(self, db_path: Path, query: CohortQuery) -> dict[str, Any]:
-        """Run a validated cohort query through the guard and return aggregate count only."""
+        """Run a validated cohort query through policy + transactional guard checks."""
+        if self.policy == "approved_templates" and not is_approved_template(query):
+            raise QueryRefusedError()
+
         con = duckdb.connect(str(db_path), read_only=True)
         try:
             dataset_hash, total_pop = _fetch_dataset_meta(con)
@@ -368,8 +479,9 @@ class QueryGuard:
         finally:
             con.close()
 
-        count = self.evaluate_and_record(dataset_hash, total_pop, member_ids)
+        canonical = query.canonical_dict()
+        count = self.evaluate_and_record(dataset_hash, total_pop, member_ids, query_meta=canonical)
         return {
             "count": count,
-            "filters": query.canonical_dict(),
+            "filters": canonical,
         }

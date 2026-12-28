@@ -53,7 +53,13 @@ def test_drug_normalization_aliases_combos_and_unparsed() -> None:
         ("metformin",),
         True,
     )
-    assert extract_ingredients("CompletelyFakeDrug 99 MG") == ((), False)
+    assert extract_ingredients("CompletelyFakeDrug 99 MG") == (("completelyfakedrug",), False)
+    assert extract_ingredients("AlphaMed 10 MG Oral Tablet / BetaMed 5 MG") == (
+        ("alphamed", "betamed"),
+        False,
+    )
+    assert extract_ingredients("500 MG Oral Tablet")[0] == ("500 mg oral tablet",)
+    assert extract_ingredients("   ") == ((), False)
 
 
 def test_unit_conversion_hba1c_unrounded_and_rejected() -> None:
@@ -150,4 +156,91 @@ def test_real_data_unit_rules_and_medication_changed_rows(tmp_path: Path) -> Non
     assert stats.rule_counts["unit_converted"] == 2
     assert stats.rule_counts["unconvertible_unit"] == 0
     assert len(obs) == 6
+    assert stats.all_reconciled()
+
+
+def test_bad_stop_dates_are_blanked_and_kept(tmp_path: Path) -> None:
+    from pipeline.verify import independent_research_count
+
+    write_csv_folder(
+        tmp_path,
+        patients=[["P1", "1980-01-01", "", "", "", "", "A", "StopTestX", "1 St", "F"]],
+        conditions=[
+            ["2020-01-01", "2025-02-30", "P1", "44054006", "Diabetes"],
+            ["2020-02-01", "1975-01-01", "P1", "59621000", "Hypertension"],
+        ],
+        medications=[
+            ["2020-03-01", "2029-01-01", "P1", "860975", "metformin"],
+        ],
+        observations=[
+            ["2020-04-01", "P1", "4548-4", "HbA1c", "6.4", "%", "numeric"],
+        ],
+    )
+    as_of = date(2026, 12, 31)
+    stats = CleaningStats()
+    patients, _ = clean_patients(tmp_path / "patients.csv", as_of, stats)
+    conds = clean_conditions(tmp_path / "conditions.csv", patients, as_of, stats)
+    meds = clean_medications(tmp_path / "medications.csv", patients, as_of, stats)
+
+    assert len(conds) == 2
+    assert all(c.stop_date is None for c in conds)
+    assert len(meds) == 1
+    assert meds[0].stop_date is None
+    assert stats.rule_counts["invalid_stop_blanked"] == 1
+    assert stats.rule_counts["stop_before_birth_blanked"] == 1
+    assert stats.rule_counts["stop_after_as_of_blanked"] == 1
+    assert stats.reconciliation["conditions.csv"].changed_rows == 2
+    assert stats.reconciliation["medications.csv"].changed_rows == 1
+    assert stats.all_reconciled()
+    assert independent_research_count(tmp_path, as_of=as_of) == 1
+
+
+def test_no_default_as_of_keeps_future_valid_dates(tmp_path: Path) -> None:
+    from pipeline.verify import independent_research_count
+
+    write_csv_folder(
+        tmp_path,
+        patients=[["P1", "2000-01-01", "", "", "", "", "A", "FutureX", "1 St", "M"]],
+        conditions=[["2030-01-01", "", "P1", "44054006", "Diabetes"]],
+        medications=[["2030-02-01", "2035-01-01", "P1", "860975", "metformin 500 mg"]],
+        observations=[["2030-02-02", "P1", "4548-4", "HbA1c", "6.5", "%", "numeric"]],
+    )
+    stats = CleaningStats()
+    patients, _ = clean_patients(tmp_path / "patients.csv", None, stats)
+    conds = clean_conditions(tmp_path / "conditions.csv", patients, None, stats)
+    meds = clean_medications(tmp_path / "medications.csv", patients, None, stats)
+    obs = list(iter_clean_observations(tmp_path / "observations.csv", patients, None, stats))
+
+    assert len(conds) == 1
+    assert len(meds) == 1
+    assert len(obs) == 1
+    assert stats.all_reconciled()
+    assert independent_research_count(tmp_path, as_of=None) == 1
+
+
+def test_missing_numeric_unit_rejected_for_all_and_partial_blanks(tmp_path: Path) -> None:
+    write_csv_folder(
+        tmp_path,
+        patients=[["P1", "1980-01-01", "", "", "", "", "A", "UnitX", "1 St", "F"]],
+        conditions=[],
+        medications=[],
+        observations=[
+            # Code 9001-1: ALL numeric rows have blank units -> both rejected!
+            ["2020-01-01", "P1", "9001-1", "MysteryNumeric", "12.5", "", "numeric"],
+            ["2020-01-02", "P1", "9001-1", "MysteryNumeric", "13.0", "", "numeric"],
+            # Code 2339-0: one present unit, one blank -> blank rejected, present kept!
+            ["2020-01-01", "P1", "2339-0", "Glucose", "100", "mg/dL", "numeric"],
+            ["2020-01-02", "P1", "2339-0", "Glucose", "110", "", "numeric"],
+            # Text observation with blank unit -> kept!
+            ["2020-01-03", "P1", "5792-7", "Urine", "Negative", "", "text"],
+        ],
+    )
+    stats = CleaningStats()
+    patients, _ = clean_patients(tmp_path / "patients.csv", None, stats)
+    obs = list(iter_clean_observations(tmp_path / "observations.csv", patients, None, stats))
+
+    assert len(obs) == 2
+    assert stats.rule_counts["missing_numeric_unit"] == 3
+    assert any(o.code == "2339-0" and o.unit == "mg/dL" for o in obs)
+    assert any(o.code == "5792-7" and o.value_text == "Negative" and o.unit == "" for o in obs)
     assert stats.all_reconciled()

@@ -20,20 +20,21 @@ def test_full_run_publishes_certificate_and_clean_log(fake_data_dir: Path, tmp_p
     state_dir = tmp_path / "state"
     key_file = state_dir / "hmac.key"
 
-    summary = run_pipeline(
-        fake_data_dir, out_dir=out_dir, key_file=key_file, history_dir=state_dir
-    )
+    summary = run_pipeline(fake_data_dir, out_dir=out_dir, key_file=key_file, history_dir=state_dir)
     assert summary["status"] == "published"
     assert summary["verification"] == "MATCH"
     assert summary["leak_scan"] == "PASS"
     assert summary["research_count"] == "23"
     assert summary["research_query_recorded"] is True
 
-    # Guard history exists inside state_dir (outside out/) with the dataset hash recorded.
-    hist_files = list(state_dir.glob("history_*.json"))
-    assert len(hist_files) == 1
-    hist_data = json.loads(hist_files[0].read_text(encoding="utf-8"))
-    assert len(hist_data["queries"]) == 1
+    # Guard history uses transactional SQLite inside state_dir (outside out/).
+    hist_db = state_dir / "history.sqlite"
+    assert hist_db.is_file()
+    import sqlite3
+
+    with sqlite3.connect(str(hist_db)) as sconn:
+        q_count = sconn.execute("SELECT COUNT(*) FROM released_queries").fetchone()[0]
+    assert q_count == 1
 
     # Rejection log has strictly 3 columns: file, row_number, rule
     with (out_dir / "rejection_log.csv").open("r", encoding="utf-8", newline="") as fh:
@@ -49,17 +50,66 @@ def test_full_run_publishes_certificate_and_clean_log(fake_data_dir: Path, tmp_p
     assert cert["output_file_hashes"]
     assert cert["certificate_hmac_sha256"]
     assert any(a["name"] == "three_query_pairwise_bypass" for a in cert["attack_results"])
+    assert any(a["name"] == "unapproved_multi_filter_template" for a in cert["attack_results"])
     assert (out_dir / "certificate.md").is_file()
 
-    # Tamper-evident certificate signature verification passes, then detects tampering.
-    from pipeline.certificate import verify_certificate_signature
+    # Full certificate integrity verification + all tampering scenarios!
+    from pipeline.certificate import verify_certificate_integrity
 
     cert_json = out_dir / "certificate.json"
-    assert verify_certificate_signature(cert_json, key_file) is True
-    tampered = json.loads(cert_json.read_text(encoding="utf-8"))
+    cert_md = out_dir / "certificate.md"
+    rej_csv = out_dir / "rejection_log.csv"
+    db_file = out_dir / "clinical.duckdb"
+    orig_cert = cert_json.read_text(encoding="utf-8")
+    orig_md = cert_md.read_text(encoding="utf-8")
+    orig_rej = rej_csv.read_bytes()
+    orig_db = db_file.read_bytes()
+
+    ok, errs = verify_certificate_integrity(cert_json, key_file, out_dir=out_dir)
+    assert ok is True and errs == []
+
+    # 1. Tamper DuckDB (flip 1 byte)
+    db_file.write_bytes(bytes([orig_db[0] ^ 1]) + orig_db[1:])
+    ok, _ = verify_certificate_integrity(cert_json, key_file, out_dir=out_dir)
+    assert ok is False
+    db_file.write_bytes(orig_db)
+
+    # 2. Tamper rejection_log.csv
+    rej_csv.write_bytes(orig_rej + b"extra.csv,1,fake\n")
+    ok, _ = verify_certificate_integrity(cert_json, key_file, out_dir=out_dir)
+    assert ok is False
+    rej_csv.write_bytes(orig_rej)
+
+    # 3. Tamper certificate.json
+    tampered = json.loads(orig_cert)
     tampered["verification"]["sql_count"] = "999"
     cert_json.write_text(json.dumps(tampered), encoding="utf-8")
-    assert verify_certificate_signature(cert_json, key_file) is False
+    ok, _ = verify_certificate_integrity(cert_json, key_file, out_dir=out_dir)
+    assert ok is False
+    cert_json.write_text(orig_cert, encoding="utf-8")
+
+    # 4. Tamper certificate.md
+    cert_md.write_text(orig_md + "\ntampered\n", encoding="utf-8")
+    ok, _ = verify_certificate_integrity(cert_json, key_file, out_dir=out_dir)
+    assert ok is False
+    cert_md.write_text(orig_md, encoding="utf-8")
+
+    # 5. Wrong key
+    wrong_key = tmp_path / "wrong.key"
+    wrong_key.write_text("aa" * 32 + "\n", encoding="ascii")
+    ok, _ = verify_certificate_integrity(cert_json, wrong_key, out_dir=out_dir)
+    assert ok is False
+
+    # 6. Delete output file
+    rej_csv.unlink()
+    ok, _ = verify_certificate_integrity(cert_json, key_file, out_dir=out_dir)
+    assert ok is False
+    rej_csv.write_bytes(orig_rej)
+
+    # 7. Malformed certificate JSON
+    cert_json.write_text("{not valid json", encoding="utf-8")
+    ok, _ = verify_certificate_integrity(cert_json, key_file, out_dir=out_dir)
+    assert ok is False
 
 
 def test_run_records_research_query_blocking_diff_attack(
@@ -77,8 +127,8 @@ def test_run_records_research_query_blocking_diff_attack(
         history_dir=state_dir,
     )
 
-    # Tightening threshold from > 5.7 to > 5.8 drops 1 patient (23 -> 22): must be refused!
-    guard = QueryGuard(history_dir=state_dir)
+    # Tightening threshold from > 5.7 to > 5.8 drops 1 patient (23 -> 22): must be refused
+    # under BOTH default approved_templates AND explicit pairwise policy!
     followup = validate_cohort_query(
         diagnosis_code="44054006",
         drug="metformin",
@@ -88,8 +138,10 @@ def test_run_records_research_query_blocking_diff_attack(
         threshold=5.8,
         later_than_first_drug_start=True,
     )
-    with pytest.raises(QueryRefusedError, match=REFUSAL_MESSAGE):
-        guard.run_guarded_query(out_dir / "clinical.duckdb", followup)
+    for pol in ("approved_templates", "pairwise"):
+        guard = QueryGuard(history_dir=state_dir, policy=pol)
+        with pytest.raises(QueryRefusedError, match=REFUSAL_MESSAGE):
+            guard.run_guarded_query(out_dir / "clinical.duckdb", followup)
 
 
 def test_utf8_bom_csv_files_and_copy_quoting(tmp_path: Path) -> None:
@@ -207,3 +259,55 @@ def test_second_distinct_fake_folder_runs_cleanly(alt_fake_data_dir: Path, tmp_p
     assert summary["status"] == "published"
     assert summary["verification"] == "MATCH"
     assert summary["research_count"] == "33"  # 23 + 10 extra patients
+
+
+def test_out_dir_safety_checks_and_normal_rerun(fake_data_dir: Path, tmp_path: Path) -> None:
+    from pipeline.ingest import InputValidationError
+    from run import OUT_MARKER_NAME
+
+    # 1. --out equals --data
+    with pytest.raises(InputValidationError, match="same"):
+        run_pipeline(fake_data_dir, out_dir=fake_data_dir, history_dir=tmp_path / "h")
+    assert (fake_data_dir / "patients.csv").is_file()
+
+    # 2. --out inside --data
+    inside = fake_data_dir / "nested_out"
+    with pytest.raises(InputValidationError, match="inside"):
+        run_pipeline(fake_data_dir, out_dir=inside, history_dir=tmp_path / "h")
+    assert not inside.exists()
+
+    # 3. --out contains --data
+    with pytest.raises(InputValidationError, match="contain"):
+        run_pipeline(fake_data_dir, out_dir=fake_data_dir.parent, history_dir=tmp_path / "h")
+    assert (fake_data_dir / "patients.csv").is_file()
+
+    # 4. --out is an existing file (not deleted!)
+    blocker_file = tmp_path / "existing_file.txt"
+    blocker_file.write_text("keep me", encoding="utf-8")
+    rc = run_cli_main(["--data", str(fake_data_dir), "--out", str(blocker_file)])
+    assert rc != 0
+    assert blocker_file.read_text(encoding="utf-8") == "keep me"
+
+    # 5. --out is a non-empty folder without marker file (nothing deleted!)
+    foreign_dir = tmp_path / "foreign_dir"
+    foreign_dir.mkdir()
+    important = foreign_dir / "keep.txt"
+    important.write_text("do not delete", encoding="utf-8")
+    rc = run_cli_main(["--data", str(fake_data_dir), "--out", str(foreign_dir)])
+    assert rc != 0
+    assert important.read_text(encoding="utf-8") == "do not delete"
+
+    # 6. Normal publish writes marker file, and a rerun into that same out/ succeeds!
+    out_dir = tmp_path / "safe_out"
+    state_dir = tmp_path / "safe_state"
+    s1 = run_pipeline(
+        fake_data_dir, out_dir=out_dir, key_file=state_dir / "hmac.key", history_dir=state_dir
+    )
+    assert s1["status"] == "published"
+    assert (out_dir / OUT_MARKER_NAME).is_file()
+
+    s2 = run_pipeline(
+        fake_data_dir, out_dir=out_dir, key_file=state_dir / "hmac.key", history_dir=state_dir
+    )
+    assert s2["status"] == "published"
+    assert (out_dir / OUT_MARKER_NAME).is_file()

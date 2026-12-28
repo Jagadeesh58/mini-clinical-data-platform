@@ -28,10 +28,13 @@ DEFAULT_MAX_SHIFT_DAYS = 365
 
 
 def load_or_create_key(key_path: Path) -> bytes:
-    """Load local HMAC secret key from disk, or generate a new 32-byte key once."""
+    """Load and validate local HMAC secret key (min 32 bytes hex), or generate once."""
     if key_path.is_file():
         raw = key_path.read_text(encoding="ascii").strip()
-        key = bytes.fromhex(raw)
+        try:
+            key = bytes.fromhex(raw)
+        except ValueError as exc:
+            raise ValueError("HMAC key file is malformed (expected hex).") from exc
         if len(key) < 32:
             raise ValueError("HMAC key file is too short; expected at least 32 bytes.")
         return key
@@ -125,7 +128,7 @@ def _bulk_copy_rows(
         path_sql = csv_path.as_posix().replace("'", "''")
         null_sql = _NULL_TOKEN.replace("'", "''")
         con.execute(
-            f'COPY "{table}" FROM \'{path_sql}\' '
+            f"COPY \"{table}\" FROM '{path_sql}' "
             f"(FORMAT CSV, HEADER false, NULL '{null_sql}', ESCAPE '\"', QUOTE '\"')"
         )
     return count
@@ -139,7 +142,7 @@ def build_clean_duckdb(
     observations_iter,
     key: bytes,
     dataset_hash: str,
-    as_of: date,
+    as_of: date | None,
     shift_dates: bool = True,
 ) -> dict[str, int]:
     """Write minimal, pseudonymized, date-shifted tables into a DuckDB file via bulk COPY."""
@@ -201,7 +204,7 @@ def build_clean_duckdb(
                 "INSERT INTO meta (key, value) VALUES (?, ?)",
                 [
                     ("dataset_hash", dataset_hash),
-                    ("as_of", as_of.isoformat()),
+                    ("as_of", as_of.isoformat() if as_of is not None else "none"),
                     ("date_shifted", "true" if shift_dates else "false"),
                     ("age_cap", str(AGE_CAP)),
                 ],

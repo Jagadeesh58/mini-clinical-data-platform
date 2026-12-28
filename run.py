@@ -91,6 +91,30 @@ def _collect_sample_api_responses(db_path: Path) -> list[tuple[str, str]]:
         ]
 
 
+OUT_MARKER_NAME = ".clinical_platform_out"
+
+
+def _validate_out_dir(data_dir: Path, out_dir: Path) -> None:
+    """Refuse unsafe --out paths before any work; never deletes existing files."""
+    data_resolved = data_dir.resolve()
+    out_resolved = out_dir.resolve()
+
+    if out_resolved == data_resolved:
+        raise InputValidationError("--out cannot be the same as --data.")
+    if out_resolved.is_relative_to(data_resolved):
+        raise InputValidationError("--out cannot be inside --data.")
+    if data_resolved.is_relative_to(out_resolved):
+        raise InputValidationError("--out cannot contain --data.")
+    if out_resolved.exists() and not out_resolved.is_dir():
+        raise InputValidationError("--out path exists and is a file, not a directory.")
+    if out_resolved.is_dir():
+        entries = list(out_resolved.iterdir())
+        if entries and not (out_resolved / OUT_MARKER_NAME).is_file():
+            raise InputValidationError(
+                "--out is a non-empty directory without a pipeline marker file."
+            )
+
+
 def _atomic_publish(stage_dir: Path, out_dir: Path) -> None:
     """Replace out_dir with stage_dir atomically where supported, rolling back on failure."""
     out_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -115,10 +139,11 @@ def run_pipeline(
     out_dir: Path = DEFAULT_OUT_DIR,
     key_file: Path = DEFAULT_KEY_FILE,
     history_dir: Path = DEFAULT_STATE_DIR,
-    as_of: date = DEFAULT_AS_OF,
+    as_of: date | None = DEFAULT_AS_OF,
     extra_leak_injector=None,
 ) -> dict[str, Any]:
     """Execute full clinical pipeline in staging and publish only if every check passes."""
+    _validate_out_dir(data_dir, out_dir)
     shift_dates = True
     paths = validate_input_dir(data_dir)
     dataset_hash, input_hashes = compute_dataset_hash(data_dir)
@@ -171,7 +196,7 @@ def run_pipeline(
             dataset_hash=dataset_hash,
             input_hashes=input_hashes,
             output_hashes=output_hashes,
-            as_of=as_of.isoformat(),
+            as_of=as_of.isoformat() if as_of is not None else "none",
             shift_dates=shift_dates,
             stats=stats,
             sql_count=sql_count,
@@ -213,6 +238,7 @@ def run_pipeline(
         if not final_cert_scan.passed:
             raise PipelineFailureError("Leak scan failed on finalized release certificate.")
 
+        (stage_dir / OUT_MARKER_NAME).write_text("clinical-platform-output\n", encoding="utf-8")
         _atomic_publish(stage_dir, out_dir)
         published = True
 
@@ -258,15 +284,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--as-of",
-        default=DEFAULT_AS_OF.isoformat(),
-        help="Cutoff date YYYY-MM-DD (default: 2026-12-31).",
+        default=None,
+        help="Optional cutoff date YYYY-MM-DD (default: none — accept all valid dates).",
     )
     args = parser.parse_args(argv)
 
-    as_of_date = parse_calendar_date(args.as_of)
-    if as_of_date is None:
-        print("Error: --as-of must be a valid YYYY-MM-DD date.", file=sys.stderr)
-        return 1
+    as_of_date: date | None = None
+    if args.as_of is not None:
+        as_of_date = parse_calendar_date(args.as_of)
+        if as_of_date is None:
+            print("Error: --as-of must be a valid YYYY-MM-DD date.", file=sys.stderr)
+            return 1
 
     try:
         summary = run_pipeline(

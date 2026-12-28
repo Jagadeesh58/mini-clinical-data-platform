@@ -12,11 +12,11 @@ New-Item -ItemType Directory -Force $demoHist | Out-Null
 # 1. Single-command pipeline: clean, bulk COPY, verify, attacks, leak scan, signed cert (~45s-4m)
 .\.venv\Scripts\python.exe run.py --data $data --history-dir $demoHist
 
-# 2. Signed release certificate + tamper check (25s)
+# 2. Release certificate + full integrity check (HMAC, DuckDB/log SHA-256, Markdown)
 Get-Content out\certificate.md
-.\.venv\Scripts\python.exe -m pipeline.certificate --cert out\certificate.json --key state\hmac.key
+.\.venv\Scripts\python.exe -m pipeline.certificate --cert out\certificate.json --key state\hmac.key --out out
 
-# 3. All bad inputs & attacks in one zero-setup script (20s)
+# 3. All bad inputs & attacks in one zero-setup script (10/10 PASS)
 .\.venv\Scripts\python.exe demo_bad_inputs.py
 
 # 4. Bad CLI inputs (20s)
@@ -24,12 +24,12 @@ Get-Content out\certificate.md
 .\.venv\Scripts\python.exe query.py --history-dir $demoHist --lab 4548-4 --op ">" --threshold 5.75
 .\.venv\Scripts\python.exe run.py --data $data --no-shift
 
-# 5. Refused single-patient / small-cohort query (20s)
+# 5. Refused narrow query & unapproved multi-filter query under default approved_templates
 .\.venv\Scripts\python.exe query.py --history-dir $demoHist --diagnosis 44054006 --drug metformin --min-age 18 --lab 4548-4 --op ">" --threshold 99.0 --later-than-start
-
-# 6. Answer a live-call NEW research question with zero code changes (15s)
-# Example: patients with diabetes (44054006) started on lisinopril aged >= 40
 .\.venv\Scripts\python.exe query.py --history-dir $demoHist --diagnosis 44054006 --drug lisinopril --min-age 40
+
+# 6. Approved single-filter cohort query with zero code changes
+.\.venv\Scripts\python.exe query.py --history-dir $demoHist --drug lisinopril
 
 # 7. Cleanup temporary demo history
 Remove-Item -Recurse -Force $demoHist

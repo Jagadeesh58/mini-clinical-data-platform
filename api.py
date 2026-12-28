@@ -12,7 +12,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
-from config import DEFAULT_DB_NAME, DEFAULT_OUT_DIR, DEFAULT_STATE_DIR, REFUSAL_MESSAGE
+from config import (
+    DEFAULT_DB_NAME,
+    DEFAULT_GUARD_POLICY,
+    DEFAULT_OUT_DIR,
+    DEFAULT_STATE_DIR,
+    REFUSAL_MESSAGE,
+)
 from pipeline.guard import (
     QueryGuard,
     QueryRefusedError,
@@ -38,11 +44,12 @@ class CohortRequest(BaseModel):
 def create_app(
     db_path: Path = DEFAULT_OUT_DIR / DEFAULT_DB_NAME,
     history_dir: Path = DEFAULT_STATE_DIR,
+    policy: str = DEFAULT_GUARD_POLICY,
 ) -> FastAPI:
     """Create the FastAPI application bound to a specific DB and history directory."""
     app = FastAPI(title="Mini Clinical Data Platform API", docs_url=None, redoc_url=None)
     app.state.db_path = db_path
-    app.state.guard = QueryGuard(history_dir=history_dir)
+    app.state.guard = QueryGuard(history_dir=history_dir, policy=policy)
 
     @app.exception_handler(RequestValidationError)
     async def _handle_request_validation(_request: Request, _exc: RequestValidationError):
@@ -98,10 +105,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run the guarded API on localhost only.")
     parser.add_argument("--db", type=Path, default=DEFAULT_OUT_DIR / DEFAULT_DB_NAME)
     parser.add_argument("--history-dir", type=Path, default=DEFAULT_STATE_DIR)
+    parser.add_argument(
+        "--policy",
+        choices=("approved_templates", "pairwise"),
+        default=DEFAULT_GUARD_POLICY,
+    )
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
 
-    configured = create_app(db_path=args.db, history_dir=args.history_dir)
+    configured = create_app(db_path=args.db, history_dir=args.history_dir, policy=args.policy)
     # Bind strictly to localhost (127.0.0.1).
     uvicorn.run(configured, host="127.0.0.1", port=args.port)
     return 0

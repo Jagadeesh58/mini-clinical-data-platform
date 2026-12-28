@@ -52,8 +52,11 @@ Missing files or missing required columns fail immediately with a clear error me
 | `unknown_patient` | Conditions, medications, observations | Blank `PATIENT` or `PATIENT` not present in `patients.csv` | Rejected |
 | `invalid_date` | Conditions, medications, observations | Non-ISO or impossible calendar date (e.g., `2025-02-30`) in `START`, `STOP`, or `DATE` | Rejected |
 | `date_before_birth` | Conditions, medications, observations | Valid event date earlier than known patient birth date | Rejected |
-| `date_after_as_of` | Conditions, medications, observations | Valid event date later than `--as-of` (default `2026-12-31`) | Rejected |
+| `date_after_as_of` | Conditions, medications, observations | Valid event `START`/`DATE` later than an explicitly provided `--as-of` cutoff (default: no cutoff — all valid calendar dates accepted) | Rejected |
 | `stop_before_start_blanked` | Conditions, medications | Valid `STOP < START`: blank `STOP` and keep the row | Changed |
+| `invalid_stop_blanked` | Conditions, medications | Invalid calendar date in `STOP`: blank `STOP` and keep the row | Changed |
+| `stop_before_birth_blanked` | Conditions, medications | Valid `STOP` earlier than known birth date: blank `STOP` and keep the row | Changed |
+| `stop_after_as_of_blanked` | Conditions, medications | Valid `STOP` later than `--as-of`: blank `STOP` and keep the row | Changed |
 | Blank `STOP` | Conditions, medications | Keep row as ongoing | Kept |
 | `blank_lab_value` | Observations | Empty/whitespace `VALUE` | Rejected |
 | `negative_hba1c` | Observations (`4548-4`) | HbA1c value `< 0` | Rejected |
@@ -61,7 +64,8 @@ Missing files or missing required columns fail immediately with a clear error me
 | `drug_normalized` | Medications | Derived generic ingredients from brand alias / salt / form / combination splitting (counted as changed only when output differs from normalized raw string) | Changed |
 | `unparsed_drug_name` | Medications | No known generic or brand alias matched (kept as-is and counted in aggregate report; not counted in `changed_rows`) | Flagged |
 | `unit_converted` | Observations | Converted numeric value to canonical unit for its LOINC code | Changed |
-| `unconvertible_unit` | Observations | Numeric value with unit missing or not convertible to the LOINC canonical unit | Rejected |
+| `missing_numeric_unit` | Observations | Numeric value with missing unit or no established canonical unit for its LOINC code | Rejected |
+| `unconvertible_unit` | Observations | Numeric value with unit not convertible to the LOINC canonical unit | Rejected |
 | Text results | Observations | `TYPE == "text"` or non-numeric value (excluding `4548-4`) requires no unit | Kept |
 
 ## 5. Drug Normalization
@@ -112,4 +116,5 @@ Because ages are computed before shifting and stored directly (capped at `90`, r
   - `count` is `0..9`, or
   - `total_population - count` is `1..9`, or
   - for any earlier accepted query `B` in the dataset's persisted history, `|A - B|` or `|B - A|` is `1..9`.
-- Query history is stored per dataset SHA-256 hash outside `out/` in `state/`, persisting across restarts.
+- Query history is stored per dataset SHA-256 hash outside `out/` in transactional SQLite (`state/history.sqlite`, `BEGIN IMMEDIATE`, WAL, `synchronous=FULL`, keyed HMAC-SHA256 member fingerprints), persisting across restarts and concurrent processes.
+- Default release policy (`approved_templates`) permits only the official research query template and single-filter counts (no extra slicing/thresholds), blocking arbitrary overlapping multi-filter combinations including the 3-query bypass. Opt-in `pairwise` mode exists only for attack demonstrations and tests.

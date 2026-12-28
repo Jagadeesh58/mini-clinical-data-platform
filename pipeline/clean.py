@@ -480,6 +480,41 @@ _NON_ALNUM_RE = re.compile(r"[^a-z0-9\s\-]")
 _WS_RE = re.compile(r"\s+")
 
 
+_DOSE_UNIT_RE = re.compile(
+    r"\b(?:"
+    r"\d+(?:\.\d+)?|"
+    r"mg|mcg|ug|g|kg|ml|l|unt|unit|units|iu|hr|hrs|meq|pct|actuat|per|"
+    r"oral|tablet|tablets|tab|capsule|capsules|cap|solution|suspension|syrup|elixir|"
+    r"injection|injectable|prefilled|syringe|cartridge|pen|injector|autoinjector|"
+    r"extended|delayed|immediate|controlled|modified|sustained|release|er|xr|sr|dr|xl|"
+    r"transdermal|patch|system|implant|cream|ointment|gel|lotion|spray|foam|"
+    r"inhaler|inhalation|aerosol|powder|topical|ophthalmic|otic|nasal|vaginal|ring|"
+    r"rectal|chewable|disintegrating|enteric|coated|film|sublingual|buccal|"
+    r"intravenous|intramuscular|subcutaneous|intrauterine|drug|medicated|"
+    r"day|days|pack|packs|dose|doses|metered|meter|box|kit|"
+    r"hcl|hydrochloride|hydrocholoride|sodium|potassium|calcium|magnesium|"
+    r"acetate|sulfate|phosphate|maleate|tartrate|fumarate|succinate|mesylate|"
+    r"besylate|citrate|bromide|chloride"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_strength_and_form(text: str) -> tuple[str, ...]:
+    """Strip strength, dosage, route, pack, and salt tokens from an unmatched drug description."""
+    kept: list[str] = []
+    for seg in _COMBO_SPLIT_RE.split(text):
+        cleaned = _NON_ALNUM_RE.sub(" ", seg)
+        cleaned = _DOSE_UNIT_RE.sub(" ", cleaned)
+        cleaned = _WS_RE.sub(" ", cleaned).strip(" -")
+        if cleaned and cleaned not in kept:
+            kept.append(cleaned)
+    if kept:
+        return tuple(sorted(kept))
+    fallback = _WS_RE.sub(" ", text).strip()
+    return (fallback,) if fallback else ()
+
+
 @lru_cache(maxsize=16_384)
 def _extract_ingredients_cached(text: str) -> tuple[tuple[str, ...], bool]:
     found: set[str] = set()
@@ -493,8 +528,9 @@ def _extract_ingredients_cached(text: str) -> tuple[tuple[str, ...], bool]:
             continue
         for generic_match in _GENERIC_RE.finditer(seg_clean):
             found.add(generic_match.group(0))
-    ingredients = tuple(sorted(found))
-    return ingredients, bool(ingredients)
+    if found:
+        return tuple(sorted(found)), True
+    return _strip_strength_and_form(text), False
 
 
 def extract_ingredients(description: str) -> tuple[tuple[str, ...], bool]:
@@ -520,7 +556,7 @@ def _try_parse_float(raw: str) -> float | None:
 
 def clean_patients(
     path: Path,
-    as_of: date,
+    as_of: date | None,
     stats: CleaningStats,
 ) -> tuple[dict[str, CleanPatient], dict[str, set[str]]]:
     """Clean patients.csv and extract in-memory PII tokens for leak scanning."""
@@ -602,7 +638,7 @@ def clean_patients(
 
         raw_birth = consolidated.get("BIRTHDATE", "").strip()
         birth_date = parse_calendar_date(raw_birth)
-        if birth_date is None or birth_date > as_of:
+        if birth_date is None or (as_of is not None and birth_date > as_of):
             birth_date = None
             stats.note_change("birth_date_unknown")
             changed = True
@@ -623,7 +659,7 @@ def clean_patients(
 def clean_conditions(
     path: Path,
     patients: dict[str, CleanPatient],
-    as_of: date,
+    as_of: date | None,
     stats: CleaningStats,
 ) -> list[CleanCondition]:
     """Clean conditions.csv with deduplication, patient check, and date validation."""
@@ -658,7 +694,7 @@ def clean_conditions(
         if patient.birth_date is not None and start_date < patient.birth_date:
             stats.reject(filename, row_number, "date_before_birth")
             continue
-        if start_date > as_of:
+        if as_of is not None and start_date > as_of:
             stats.reject(filename, row_number, "date_after_as_of")
             continue
 
@@ -667,15 +703,18 @@ def clean_conditions(
         if stop_raw:
             parsed_stop = parse_calendar_date(stop_raw)
             if parsed_stop is None:
-                stats.reject(filename, row_number, "invalid_date")
-                continue
-            if patient.birth_date is not None and parsed_stop < patient.birth_date:
-                stats.reject(filename, row_number, "date_before_birth")
-                continue
-            if parsed_stop > as_of:
-                stats.reject(filename, row_number, "date_after_as_of")
-                continue
-            if parsed_stop < start_date:
+                stop_date = None
+                stats.note_change("invalid_stop_blanked")
+                changed = True
+            elif patient.birth_date is not None and parsed_stop < patient.birth_date:
+                stop_date = None
+                stats.note_change("stop_before_birth_blanked")
+                changed = True
+            elif as_of is not None and parsed_stop > as_of:
+                stop_date = None
+                stats.note_change("stop_after_as_of_blanked")
+                changed = True
+            elif parsed_stop < start_date:
                 stop_date = None
                 stats.note_change("stop_before_start_blanked")
                 changed = True
@@ -701,7 +740,7 @@ def clean_conditions(
 def clean_medications(
     path: Path,
     patients: dict[str, CleanPatient],
-    as_of: date,
+    as_of: date | None,
     stats: CleaningStats,
 ) -> list[CleanMedication]:
     """Clean medications.csv and derive normalized generic drug ingredients."""
@@ -736,7 +775,7 @@ def clean_medications(
         if patient.birth_date is not None and start_date < patient.birth_date:
             stats.reject(filename, row_number, "date_before_birth")
             continue
-        if start_date > as_of:
+        if as_of is not None and start_date > as_of:
             stats.reject(filename, row_number, "date_after_as_of")
             continue
 
@@ -745,15 +784,18 @@ def clean_medications(
         if stop_raw:
             parsed_stop = parse_calendar_date(stop_raw)
             if parsed_stop is None:
-                stats.reject(filename, row_number, "invalid_date")
-                continue
-            if patient.birth_date is not None and parsed_stop < patient.birth_date:
-                stats.reject(filename, row_number, "date_before_birth")
-                continue
-            if parsed_stop > as_of:
-                stats.reject(filename, row_number, "date_after_as_of")
-                continue
-            if parsed_stop < start_date:
+                stop_date = None
+                stats.note_change("invalid_stop_blanked")
+                changed = True
+            elif patient.birth_date is not None and parsed_stop < patient.birth_date:
+                stop_date = None
+                stats.note_change("stop_before_birth_blanked")
+                changed = True
+            elif as_of is not None and parsed_stop > as_of:
+                stop_date = None
+                stats.note_change("stop_after_as_of_blanked")
+                changed = True
+            elif parsed_stop < start_date:
                 stop_date = None
                 stats.note_change("stop_before_start_blanked")
                 changed = True
@@ -796,7 +838,7 @@ def clean_medications(
 def _determine_canonical_units(
     path: Path,
     patients: dict[str, CleanPatient],
-    as_of: date,
+    as_of: date | None,
 ) -> dict[str, str]:
     """Pass 1 over observations.csv to determine one canonical unit per numeric LOINC code."""
     seen_digests: set[bytes] = set()
@@ -813,7 +855,7 @@ def _determine_canonical_units(
         if patient is None:
             continue
         obs_date = parse_calendar_date(get_cell(raw_row, col_index, "DATE"))
-        if obs_date is None or obs_date > as_of:
+        if obs_date is None or (as_of is not None and obs_date > as_of):
             continue
         if patient.birth_date is not None and obs_date < patient.birth_date:
             continue
@@ -843,7 +885,7 @@ def _determine_canonical_units(
 def iter_clean_observations(
     path: Path,
     patients: dict[str, CleanPatient],
-    as_of: date,
+    as_of: date | None,
     stats: CleaningStats,
 ):
     """Stream cleaned observations.csv in two low-memory passes."""
@@ -876,7 +918,7 @@ def iter_clean_observations(
         if patient.birth_date is not None and obs_date < patient.birth_date:
             stats.reject(filename, row_number, "date_before_birth")
             continue
-        if obs_date > as_of:
+        if as_of is not None and obs_date > as_of:
             stats.reject(filename, row_number, "date_after_as_of")
             continue
 
@@ -897,6 +939,9 @@ def iter_clean_observations(
                 continue
             if num_val < 0:
                 stats.reject(filename, row_number, "negative_hba1c")
+                continue
+            if not norm_unit:
+                stats.reject(filename, row_number, "missing_numeric_unit")
                 continue
             converted = convert_unit(code, num_val, norm_unit, HBA1C_CANONICAL_UNIT)
             if converted is None:
@@ -933,7 +978,10 @@ def iter_clean_observations(
             continue
 
         target_unit = canonical_units.get(code, "")
-        if target_unit and norm_unit != target_unit:
+        if not norm_unit or not target_unit:
+            stats.reject(filename, row_number, "missing_numeric_unit")
+            continue
+        if norm_unit != target_unit:
             converted = convert_unit(code, num_val, norm_unit, target_unit)
             if converted is None:
                 stats.reject(filename, row_number, "unconvertible_unit")

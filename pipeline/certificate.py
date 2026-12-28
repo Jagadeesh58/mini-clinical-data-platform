@@ -11,14 +11,43 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from config import DEFAULT_CERT_MD_NAME, DEFAULT_DB_NAME, DEFAULT_REJECTION_LOG_NAME
 from pipeline.clean import CleaningStats
+from pipeline.ingest import compute_file_sha256
 from pipeline.verify import LeakScanResult, format_patient_count
+
+_REQUIRED_CERT_KEYS = frozenset(
+    {
+        "generated_at_utc",
+        "dataset_hash",
+        "as_of",
+        "date_shifted",
+        "input_file_hashes",
+        "output_file_hashes",
+        "reconciliation",
+        "all_reconciled",
+        "rule_counts",
+        "verification",
+        "leak_scan",
+        "attack_results",
+        "known_limits",
+        "certificate_hmac_sha256",
+    }
+)
 
 
 def _canonical_cert_bytes(cert: dict[str, Any]) -> bytes:
     """Serialize certificate deterministically without the signature field."""
     unsigned = {k: v for k, v in cert.items() if k != "certificate_hmac_sha256"}
     return json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _load_valid_key(key_path: Path) -> bytes:
+    raw = key_path.read_text(encoding="ascii").strip()
+    key = bytes.fromhex(raw)
+    if len(key) < 32:
+        raise ValueError("Signing key must be at least 32 bytes.")
+    return key
 
 
 def sign_certificate(cert: dict[str, Any], key: bytes) -> dict[str, Any]:
@@ -29,15 +58,78 @@ def sign_certificate(cert: dict[str, Any], key: bytes) -> dict[str, Any]:
     return signed
 
 
+def verify_certificate_integrity(
+    cert_json_path: Path,
+    key_path: Path,
+    *,
+    out_dir: Path | None = None,
+    check_hashes: bool = True,
+    check_markdown: bool = True,
+) -> tuple[bool, list[str]]:
+    """Verify certificate schema, HMAC signature, actual output file hashes, and Markdown copy."""
+    errors: list[str] = []
+    try:
+        cert = json.loads(cert_json_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False, ["Certificate JSON is missing or malformed."]
+
+    if not isinstance(cert, dict):
+        return False, ["Certificate JSON must be an object."]
+
+    missing = sorted(_REQUIRED_CERT_KEYS - set(cert.keys()))
+    if missing:
+        return False, [f"Certificate missing required field(s): {', '.join(missing)}"]
+
+    if not isinstance(cert["output_file_hashes"], dict):
+        return False, ["Certificate output_file_hashes must be an object."]
+
+    actual_sig = cert.get("certificate_hmac_sha256")
+    if not isinstance(actual_sig, str) or len(actual_sig) != 64:
+        return False, ["Certificate HMAC signature is missing or malformed."]
+
+    try:
+        key = _load_valid_key(key_path)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False, ["Signing key file is missing or malformed."]
+
+    expected_sig = hmac.new(key, _canonical_cert_bytes(cert), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(actual_sig, expected_sig):
+        errors.append("HMAC signature mismatch (certificate tampered or wrong key).")
+
+    base_dir = out_dir if out_dir is not None else cert_json_path.parent
+    if check_hashes:
+        out_hashes: dict[str, Any] = cert["output_file_hashes"]
+        for req_file in (DEFAULT_DB_NAME, DEFAULT_REJECTION_LOG_NAME):
+            if req_file not in out_hashes:
+                errors.append(f"Certificate missing hash for required output: {req_file}")
+                continue
+            target = base_dir / req_file
+            if not target.is_file():
+                errors.append(f"Missing output file: {req_file}")
+                continue
+            actual_hash = compute_file_sha256(target)
+            if not hmac.compare_digest(actual_hash, str(out_hashes[req_file])):
+                errors.append(f"SHA-256 hash mismatch for output file: {req_file}")
+
+    if check_markdown:
+        md_path = base_dir / DEFAULT_CERT_MD_NAME
+        if not md_path.is_file():
+            errors.append(f"Missing Markdown certificate: {DEFAULT_CERT_MD_NAME}")
+        else:
+            actual_md = md_path.read_text(encoding="utf-8")
+            expected_md = render_certificate_markdown(cert)
+            if actual_md != expected_md:
+                errors.append("Markdown certificate does not match certificate.json.")
+
+    return len(errors) == 0, errors
+
+
 def verify_certificate_signature(cert_json_path: Path, key_path: Path) -> bool:
-    """Verify the HMAC-SHA256 signature of a published certificate.json file."""
-    cert = json.loads(cert_json_path.read_text(encoding="utf-8"))
-    actual = str(cert.get("certificate_hmac_sha256", ""))
-    if not actual:
-        return False
-    key = bytes.fromhex(key_path.read_text(encoding="ascii").strip())
-    expected = hmac.new(key, _canonical_cert_bytes(cert), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(actual, expected)
+    """Verify HMAC signature only (use verify_certificate_integrity for full output checks)."""
+    ok, _ = verify_certificate_integrity(
+        cert_json_path, key_path, check_hashes=False, check_markdown=False
+    )
+    return ok
 
 
 def build_certificate_data(
@@ -200,27 +292,25 @@ def write_certificate(cert: dict[str, Any], md_path: Path, json_path: Path) -> N
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify a release certificate HMAC signature.")
+    parser = argparse.ArgumentParser(
+        description="Verify release certificate HMAC signature, output hashes, and Markdown."
+    )
     parser.add_argument("--cert", required=True, type=Path, help="Path to certificate.json.")
     parser.add_argument("--key", required=True, type=Path, help="Path to local HMAC key file.")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output directory containing clinical.duckdb and rejection_log.csv.",
+    )
     args = parser.parse_args(argv)
 
-    if not args.cert.is_file() or not args.key.is_file():
-        print("Error: Certificate or key file not found.", file=sys.stderr)
-        return 1
-    try:
-        valid = verify_certificate_signature(args.cert, args.key)
-    except Exception:
-        print("Error: Failed to verify certificate signature.", file=sys.stderr)
-        return 1
-
+    valid, errors = verify_certificate_integrity(args.cert, args.key, out_dir=args.out)
     if valid:
-        print("VALID: release certificate signature verified.")
+        print("VALID: release certificate signature, output hashes, and Markdown verified.")
         return 0
-    print(
-        "INVALID: release certificate signature mismatch (tampered or wrong key).",
-        file=sys.stderr,
-    )
+    for err in errors:
+        print(f"INVALID: {err}", file=sys.stderr)
     return 2
 
 
